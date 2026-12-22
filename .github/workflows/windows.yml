@@ -1,0 +1,58 @@
+name: Windows build (fase 1)
+
+# Compila en Windows lo que el prototipo ya tiene: la librería de tarifa y el
+# panel Tauri (NSIS .exe con WebView2 embebido). En la fase 2 se añadirán los
+# binarios del servidor y del agente.
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "crates/tarifa/**"
+      - "apps/panel/**"
+      - ".github/workflows/windows.yml"
+      - "Cargo.toml"
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Instalar Rust (stable MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Instalar Node 22 LTS
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: "apps/panel/package-lock.json"
+
+      - name: Pruebas de la tarifa (Rust)
+        run: cargo test -p ciber-tarifa
+
+      - name: Instalar dependencias del frontend
+        working-directory: apps/panel
+        run: npm ci
+
+      - name: Compilar el frontend
+        working-directory: apps/panel
+        run: npm run build
+
+      - name: Compilar el panel Tauri (NSIS .exe x64, WebView2 offlineInstaller)
+        working-directory: apps/panel
+        run: npx tauri build --target x86_64-pc-windows-msvc --bundles nsis
+
+      - name: Publicar el instalador y los binarios
+        uses: actions/upload-artifact@v4
+        with:
+          name: nice-panel-control-windows
+          if-no-files-found: error
+          path: |
+            apps/panel/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
+            apps/panel/src-tauri/target/x86_64-pc-windows-msvc/release/nice-panel-control.exe

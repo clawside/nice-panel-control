@@ -1,0 +1,12 @@
+[package]
+name = "ciber-tarifa"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cálculo de tarifa de Nice Panel Control: fuente única de verdad, enteros en VES"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = "1"

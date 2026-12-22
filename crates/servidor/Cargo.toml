@@ -1,0 +1,9 @@
+[package]
+name = "ciber-servidor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Servidor central de Nice Panel Control (fase 2: SQLite + API LAN)"
+
+[dependencies]
+ciber-tarifa = { path = "../tarifa" }

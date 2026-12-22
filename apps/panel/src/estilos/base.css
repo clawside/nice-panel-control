@@ -1,0 +1,49 @@
+html, body { height: 100%; }
+body {
+  margin: 0;
+  font-family: "Inter", "Segoe UI", system-ui, -apple-system, "Noto Sans", sans-serif;
+  background: var(--fondo);
+  color: var(--texto);
+  font-size: 14px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+}
+
+:root {
+  /* Paleta SaaS: gris frío claro + blanco + azul acento */
+  --fondo: #f1f4f9;
+  --fondo-panel: #ffffff;
+  --fondo-sutil: #f7f9fc;
+  --borde: #e2e8f0;
+  --borde-fuerte: #cbd5e1;
+  --texto: #0f172a;
+  --texto-suave: #64748b;
+  --texto-tenue: #64748b;
+  --azul: #2563eb;
+  --azul-oscuro: #1d4ed8;
+  --azul-claro: #eff6ff;
+  --azul-borde: #bfdbfe;
+  /* Identidad Nice Photo Store: naranja corporativo */
+  --naranja: #f97316;
+  --naranja-oscuro: #c2410c;
+  --naranja-claro: #fff7ed;
+  --naranja-borde: #fed7aa;
+  --verde: #15803d;
+  --verde-claro: #f0fdf4;
+  --verde-borde: #bbf7d0;
+  --ambar: #b45309;
+  --ambar-claro: #fffbeb;
+  --ambar-borde: #fde68a;
+  --rojo: #b91c1c;
+  --rojo-claro: #fef2f2;
+  --rojo-borde: #fecaca;
+  --gris-claro: #f1f5f9;
+  --gris-borde: #cbd5e1;
+  --radio: 10px;
+  --radio-sm: 7px;
+  --sombra: 0 1px 2px rgba(15, 23, 42, 0.04), 0 1px 3px rgba(15, 23, 42, 0.06);
+  --sombra-media: 0 6px 20px rgba(15, 23, 42, 0.10), 0 2px 6px rgba(15, 23, 42, 0.05);
+}
+
+* { box-sizing: border-box; }
+button { font: inherit; }

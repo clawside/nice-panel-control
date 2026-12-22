@@ -1,0 +1,10 @@
+# build
+target/
+apps/panel/node_modules/
+apps/panel/dist/
+apps/panel/src-tauri/gen/
+
+# SO / editor
+.DS_Store
+Thumbs.db
+*.log

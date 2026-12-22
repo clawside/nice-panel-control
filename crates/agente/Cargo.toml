@@ -1,0 +1,8 @@
+[package]
+name = "ciber-agente"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Agente nativo de Nice Panel Control para PC cliente Windows (fase 3)"
+
+[dependencies]
