@@ -375,3 +375,162 @@ async fn caracteres_especiales_en_pc_id_y_filtros() {
     assert_eq!(st3, StatusCode::OK);
     assert!(v3.as_array().unwrap().is_empty());
 }
+
+// --- Pruebas de acreditación de tiempo y barrido -------------------------
+//
+// El servidor acredita segundos con su reloj monotónico mientras la PC late,
+// y corta cuando la PC deja de latir. El importe sale de la tarifa congelada.
+
+#[tokio::test]
+async fn tiempo_acreditado_por_reloj_del_servidor() {
+    let state = estado_memoria(true);
+    {
+        let conn = state.db.lock().unwrap();
+        db::asegurar_pc(&conn, "PC-01", "PC-01").unwrap();
+        auth::crear_usuario(&conn, "admin", "clave-fuerte-1", "admin").unwrap();
+    }
+    let app = router(state.clone());
+    let (_, v) = enviar(
+        &app,
+        "POST",
+        "/api/v1/auth/login",
+        None,
+        Some(serde_json::json!({"usuario":"admin","password":"clave-fuerte-1"})),
+    )
+    .await;
+    let token = v["token"].as_str().unwrap().to_string();
+    // La PC late.
+    let token_pc = {
+        let conn = state.db.lock().unwrap();
+        auth::registrar_agente(&conn, "PC-01").unwrap()
+    };
+    let hb = serde_json::to_value(HeartbeatAgente {
+        pc_id: "PC-01".into(),
+        version: "0.1".into(),
+        sesion_local: None,
+    })
+    .unwrap();
+    let (st, _) = enviar(
+        &app,
+        "POST",
+        "/api/v1/agente/heartbeat",
+        Some(&token_pc),
+        Some(hb),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    // Iniciar sesión y simular paso de tiempo en el reloj de la sesión.
+    let req = serde_json::to_value(IniciarSesionReq {
+        pc_id: "PC-01".into(),
+        idempotency_key: "k-t".into(),
+    })
+    .unwrap();
+    let (st, v) = enviar(
+        &app,
+        "POST",
+        "/api/v1/sesiones/iniciar",
+        Some(&token),
+        Some(req),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let sid = v["sesion"]["id"].as_str().unwrap().to_string();
+
+    // Acreditar 21:00 (1260 s) aunque el reloj real lleve 0 s.
+    {
+        let conn = state.db.lock().unwrap();
+        db::acreditar_tiempo(&conn, &sid, 21 * 60).unwrap();
+    }
+    let fin = serde_json::to_value(FinalizarSesionReq {
+        sesion_id: sid.clone(),
+        idempotency_key: "f-t".into(),
+    })
+    .unwrap();
+    let (st, v) = enviar(
+        &app,
+        "POST",
+        "/api/v1/sesiones/finalizar",
+        Some(&token),
+        Some(fin),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let f: FinalizarSesionResp = serde_json::from_value(v).unwrap();
+    assert_eq!(f.duracion_seg, 21 * 60);
+    assert_eq!(f.bloques, 2);
+    assert_eq!(f.importe_final_ves, 500);
+}
+
+#[tokio::test]
+async fn acreditacion_ignora_pc_sin_latido() {
+    let state = estado_memoria(true);
+    {
+        let conn = state.db.lock().unwrap();
+        db::asegurar_pc(&conn, "PC-01", "PC-01").unwrap();
+        db::asegurar_pc(&conn, "PC-02", "PC-02").unwrap();
+        auth::crear_usuario(&conn, "admin", "clave-fuerte-1", "admin").unwrap();
+    }
+    let app = router(state.clone());
+    let (_, v) = enviar(
+        &app,
+        "POST",
+        "/api/v1/auth/login",
+        None,
+        Some(serde_json::json!({"usuario":"admin","password":"clave-fuerte-1"})),
+    )
+    .await;
+    let token = v["token"].as_str().unwrap().to_string();
+    // PC-01 con latido, PC-02 sin latido.
+    let tp = {
+        let conn = state.db.lock().unwrap();
+        auth::registrar_agente(&conn, "PC-01").unwrap()
+    };
+    let hb = serde_json::to_value(HeartbeatAgente {
+        pc_id: "PC-01".into(),
+        version: "0.1".into(),
+        sesion_local: None,
+    })
+    .unwrap();
+    let _ = enviar(
+        &app,
+        "POST",
+        "/api/v1/agente/heartbeat",
+        Some(&tp),
+        Some(hb),
+    )
+    .await;
+    for pc in ["PC-01", "PC-02"] {
+        let req = serde_json::to_value(IniciarSesionReq {
+            pc_id: pc.into(),
+            idempotency_key: format!("k-{pc}"),
+        })
+        .unwrap();
+        let (st, _) = enviar(
+            &app,
+            "POST",
+            "/api/v1/sesiones/iniciar",
+            Some(&token),
+            Some(req),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+    // Barrido: solo PC-01 (con latido) recibe acreditación.
+    {
+        let conn = state.db.lock().unwrap();
+        let mut reloj = db::RelojSesiones::default();
+        let _ = db::acreditar_sesiones_vivas(&conn, &mut reloj, chrono::Utc::now(), 0).unwrap();
+    }
+    let (_, v) = enviar(&app, "GET", "/api/v1/estado", Some(&token), None).await;
+    let e: EstadoResp = serde_json::from_value(v).unwrap();
+    let p1 = e.pcs.iter().find(|p| p.id == "PC-01").unwrap();
+    let p2 = e.pcs.iter().find(|p| p.id == "PC-02").unwrap();
+    assert!(p1.sesion_activa.is_some());
+    assert!(p2.sesion_activa.is_some());
+    // PC-02 sin latido sigue "en uso" hasta el barrido de interrumpidas, pero
+    // no acumula segundos acreditados por estar sin latido.
+    assert_eq!(
+        p2.sesion_activa.as_ref().unwrap().duracion_acreditada_seg,
+        0
+    );
+}

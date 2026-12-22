@@ -120,9 +120,10 @@ fn main() {
 
     let estado = Arc::new(AppState {
         db: Mutex::new(conn),
+        reloj: Mutex::new(ciber_servidor::db::RelojSesiones::default()),
         modo_inseguro: opts.dev_insecure,
     });
-    let app = router(estado);
+    let app = router(estado.clone());
 
     let addr: SocketAddr = match opts.listen.parse() {
         Ok(a) => a,
@@ -136,6 +137,25 @@ fn main() {
         .enable_all()
         .build()
         .expect("tokio");
+
+    // Barrido periódico: acredita tiempo de sesiones con latido reciente y
+    // marca interrumpidas las que perdieron el latido. Cada 5 s.
+    let estado_barrido = estado.clone();
+    rt.spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
+        loop {
+            tick.tick().await;
+            let Ok(conn) = estado_barrido.db.lock() else {
+                continue;
+            };
+            let Ok(mut reloj) = estado_barrido.reloj.lock() else {
+                continue;
+            };
+            let ahora = chrono::Utc::now();
+            let _ = ciber_servidor::db::acreditar_sesiones_vivas(&conn, &mut reloj, ahora, 5);
+            let _ = ciber_servidor::db::marcar_interrumpidas_sin_latido(&conn, ahora);
+        }
+    });
 
     rt.block_on(async move {
         if opts.dev_insecure {

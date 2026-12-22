@@ -260,6 +260,40 @@ pub fn cambiar_tarifa(conn: &Connection, nueva: &Tarifa, actor: &str) -> Result<
     Ok(*nueva)
 }
 
+/// Acredita tiempo de todas las sesiones activas cuya PC tiene latido
+/// reciente, usando el reloj monotónico del servidor. Devuelve cuántas
+/// sesiones se actualizaron. No acredita a PCs sin latido (esas las marca
+/// `marcar_interrumpidas_sin_latido`).
+pub fn acreditar_sesiones_vivas(
+    conn: &Connection,
+    reloj: &mut RelojSesiones,
+    ahora: DateTime<Utc>,
+    intervalo_seg: u64,
+) -> Result<usize> {
+    let mut stmt = conn.prepare(
+        "SELECT s.id, p.ultimo_latido FROM sesiones s JOIN pcs p ON p.id = s.pc_id
+         WHERE s.estado = 'activa'",
+    )?;
+    let filas: Vec<(String, Option<String>)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<std::result::Result<_, _>>()?;
+    let mut n = 0;
+    for (id, latido) in filas {
+        let vivo = latido
+            .as_deref()
+            .map(|l| (ahora - texto_a_ts(l)).num_seconds() <= LATIDO_MAX_SEG)
+            .unwrap_or(false);
+        if !vivo {
+            continue;
+        }
+        if let Some(total) = reloj.avanzar(&id, intervalo_seg) {
+            acreditar_tiempo(conn, &id, total)?;
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
 /// Registra un evento de auditoría.
 pub fn registrar_evento(
     conn: &Connection,
@@ -713,8 +747,8 @@ pub fn duracion_acreditada(conn: &Connection, sesion_id: &str) -> Result<u64> {
     }
 }
 
-/// Acredita tiempo verificado de una sesión (lo llama el barrido/heartbeat
-/// cuando hay latido reciente). Persistencia frecuente sin facturar de más.
+/// Acredita tiempo verificado de una sesión (persistencia frecuente).
+/// Solo suma si el valor nuevo es mayor que el acreditado (idempotente).
 pub fn acreditar_tiempo(conn: &Connection, sesion_id: &str, segundos: u64) -> Result<()> {
     conn.execute(
         "UPDATE sesiones SET duracion_acreditada_seg = ?2, actualizado_en = ?3
@@ -722,6 +756,50 @@ pub fn acreditar_tiempo(conn: &Connection, sesion_id: &str, segundos: u64) -> Re
         params![sesion_id, segundos as i64, ts_a_texto(&Utc::now())],
     )?;
     Ok(())
+}
+
+/// Reloj monotónico del proceso: mide tramos de una sesión sin depender de la
+/// hora de pared (que puede saltar por NTP). Guarda, por sesión, el instante
+/// monotónico de la última acreditación y los segundos ya acreditados.
+#[derive(Default)]
+pub struct RelojSesiones {
+    por_sesion: std::collections::HashMap<String, (std::time::Instant, u64)>,
+}
+
+impl RelojSesiones {
+    /// Marca el arranque de una sesión (t=0).
+    pub fn iniciar(&mut self, sesion_id: &str) {
+        self.por_sesion
+            .insert(sesion_id.to_string(), (std::time::Instant::now(), 0));
+    }
+
+    /// Devuelve los segundos acreditados nuevos desde el último punto, si
+    /// pasó el intervalo mínimo (p. ej. 5 s). Si la sesión no estaba
+    /// registrada, la registra desde ahora (no acredita el tiempo anterior
+    /// no verificado).
+    pub fn avanzar(&mut self, sesion_id: &str, min_intervalo_seg: u64) -> Option<u64> {
+        let ahora = std::time::Instant::now();
+        let e = self
+            .por_sesion
+            .entry(sesion_id.to_string())
+            .or_insert((ahora, 0));
+        let delta = ahora.duration_since(e.0).as_secs();
+        if delta >= min_intervalo_seg {
+            e.0 = ahora;
+            e.1 = e.1.saturating_add(delta);
+            Some(e.1)
+        } else {
+            None
+        }
+    }
+
+    pub fn total(&self, sesion_id: &str) -> u64 {
+        self.por_sesion.get(sesion_id).map(|x| x.1).unwrap_or(0)
+    }
+
+    pub fn olvidar(&mut self, sesion_id: &str) {
+        self.por_sesion.remove(sesion_id);
+    }
 }
 
 /// Aplica un heartbeat de agente: actualiza el latido y devuelve instrucción.

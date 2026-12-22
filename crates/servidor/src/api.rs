@@ -29,6 +29,8 @@ pub const SERVIDOR_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub struct AppState {
     /// SQLite protegido por mutex: operaciones cortas, un solo escritor.
     pub db: Mutex<Connection>,
+    /// Reloj monotónico por sesión (acreditación de tiempo verificado).
+    pub reloj: Mutex<db::RelojSesiones>,
     pub modo_inseguro: bool,
 }
 
@@ -190,11 +192,18 @@ async fn iniciar_sesion(
         Err(_) => return respuesta_error(Error::Base("mutex".into())),
     };
     match db::iniciar_sesion(&conn, &pc, &usuario, &key, Utc::now()) {
-        Ok(r) => Json(IniciarSesionResp {
-            sesion: r.sesion,
-            repetida: r.repetida,
-        })
-        .into_response(),
+        Ok(r) => {
+            if !r.repetida {
+                if let Ok(mut reloj) = state.reloj.lock() {
+                    reloj.iniciar(&r.sesion.id);
+                }
+            }
+            Json(IniciarSesionResp {
+                sesion: r.sesion,
+                repetida: r.repetida,
+            })
+            .into_response()
+        }
         Err(e) => respuesta_error(e),
     }
 }
@@ -222,6 +231,15 @@ async fn finalizar_sesion(
     // El servidor es la autoridad del tiempo: usa la duración acreditada que
     // él mismo persistió (más el tramo verificado por heartbeat). El cliente
     // no envía duración ni importe.
+    // Acredita el último tramo medido con el reloj monotónico del servidor.
+    if let Ok(mut reloj) = state.reloj.lock() {
+        if let Some(total) = reloj.avanzar(&sid, 0) {
+            if let Err(e) = db::acreditar_tiempo(&conn, &sid, total) {
+                return respuesta_error(e);
+            }
+        }
+        reloj.olvidar(&sid);
+    }
     let duracion = match db::duracion_acreditada(&conn, &sid) {
         Ok(d) => d,
         Err(e) => return respuesta_error(e),
@@ -393,6 +411,7 @@ pub fn estado_memoria(modo_inseguro: bool) -> SharedState {
     let conn = db::abrir_memoria().expect("sqlite en memoria");
     Arc::new(AppState {
         db: Mutex::new(conn),
+        reloj: Mutex::new(db::RelojSesiones::default()),
         modo_inseguro,
     })
 }
