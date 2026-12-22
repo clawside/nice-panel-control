@@ -6,6 +6,8 @@
 //! función REAL de cálculo de `ciber-tarifa` para que la UI y las pruebas
 //! compartan la misma fórmula.
 
+mod cliente;
+
 use ciber_tarifa::{calcular, calcular_segundos, formatear_bs, Consumo, Tarifa};
 
 /// Devuelve el consumo calculado con la tarifa real para unos minutos dados.
@@ -46,6 +48,86 @@ fn qa_splash_ms() -> u32 {
         .unwrap_or(0)
 }
 
+// ---------------------------------------------------------------------------
+// FASE 4 — comandos del panel conectado al servidor (viven en Rust: el
+// frontend nunca calcula importes oficiales ni toca TLS).
+// ---------------------------------------------------------------------------
+use cliente::ConfigPanel;
+
+#[tauri::command]
+fn panel_config() -> ConfigPanel {
+    cliente::leer_config()
+}
+
+#[tauri::command]
+fn panel_guardar_config(cfg: ConfigPanel) -> Result<(), String> {
+    cliente::guardar_config(&cfg)
+}
+
+#[tauri::command]
+async fn panel_probar_conexion(cfg: ConfigPanel) -> Result<ciber_protocolo::SaludResp, String> {
+    cliente::probar_conexion(&cfg).await
+}
+
+#[tauri::command]
+async fn panel_login(
+    cfg: ConfigPanel,
+    usuario: String,
+    password: String,
+) -> Result<ciber_protocolo::LoginResp, String> {
+    cliente::login(&cfg, &usuario, &password).await
+}
+
+#[tauri::command]
+async fn panel_estado(
+    cfg: ConfigPanel,
+    token: String,
+) -> Result<ciber_protocolo::EstadoResp, String> {
+    cliente::estado(&cfg, &token).await
+}
+
+#[tauri::command]
+async fn panel_iniciar(
+    cfg: ConfigPanel,
+    token: String,
+    pc_id: String,
+    idempotency_key: String,
+) -> Result<ciber_protocolo::IniciarSesionResp, String> {
+    cliente::iniciar(&cfg, &token, &pc_id, &idempotency_key).await
+}
+
+#[tauri::command]
+async fn panel_finalizar(
+    cfg: ConfigPanel,
+    token: String,
+    sesion_id: String,
+    idempotency_key: String,
+) -> Result<ciber_protocolo::FinalizarSesionResp, String> {
+    cliente::finalizar(&cfg, &token, &sesion_id, &idempotency_key).await
+}
+
+#[tauri::command]
+async fn panel_historial(
+    cfg: ConfigPanel,
+    token: String,
+) -> Result<Vec<ciber_protocolo::SesionHistorial>, String> {
+    cliente::historial(&cfg, &token).await
+}
+
+#[tauri::command]
+async fn panel_cambiar_tarifa(
+    cfg: ConfigPanel,
+    token: String,
+    tarifa: ciber_protocolo::TarifaDto,
+) -> Result<ciber_protocolo::TarifaDto, String> {
+    cliente::cambiar_tarifa(&cfg, &token, tarifa).await
+}
+
+#[tauri::command]
+async fn panel_respaldo(cfg: ConfigPanel, token: String, ruta: String) -> Result<(), String> {
+    cliente::respaldar(&cfg, &token, &ruta).await
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -54,7 +136,17 @@ pub fn run() {
             tarifa_demo_segundos,
             tarifa_actual,
             formato_bs,
-            qa_splash_ms
+            qa_splash_ms,
+            panel_config,
+            panel_guardar_config,
+            panel_probar_conexion,
+            panel_login,
+            panel_estado,
+            panel_iniciar,
+            panel_finalizar,
+            panel_historial,
+            panel_cambiar_tarifa,
+            panel_respaldo
         ])
         .run(tauri::generate_context!())
         .expect("error al ejecutar Nice Panel Control");

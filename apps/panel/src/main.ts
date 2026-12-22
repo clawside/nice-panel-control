@@ -5,20 +5,27 @@ import "./estilos/splash.css";
 import { ahoraSim, finalizarPC, getEstado, iniciarPC, navegar, suscribir, guardarDemo } from "./lib/estado";
 import { calcular, formatearBs } from "./lib/tarifa";
 import { icono } from "./lib/iconos";
-import { toast } from "./lib/avisos";
+import { toast, escapar } from "./lib/avisos";
 import { crearVistaPanel } from "./vistas/panel";
 import { crearVistaHistorial } from "./vistas/historial";
 import { crearVistaConfig } from "./vistas/config";
+import { crearVistaPanelReal, type VistaReal } from "./vistas/panel-real";
+import { crearVistaHistorialReal } from "./vistas/historial-real";
+import { crearVistaConfigReal } from "./vistas/config-real";
 import { crearSplash } from "./splash";
 import { tarifaDelBackend } from "./lib/tauri";
 import { cargarLogo, MARCA_APP } from "./lib/marca";
+import { cambiarModo, cargarConfig, getReal, suscribirReal, type EstadoReal } from "./lib/real";
 import type { VistaPanel } from "./vistas/panel";
 import type { EstadoApp } from "./lib/estado";
 
 // ---------------------------------------------------------------------------
 // Shell: barra lateral fija + cabecera + vista activa.
-// La vista se repinta solo cuando cambia algo relevante. El cronómetro corre
-// cada segundo y actualiza únicamente los textos de tiempo/monto.
+//
+// Dos modos EXCLUYENTES:
+//   - REAL (por defecto): datos del servidor LAN vía Rust (TLS con huella).
+//   - DEMO: prototipo simulado local, etiquetado, sin servidor.
+// Nunca se mezclan: `modo` decide qué estado y qué vistas se pintan.
 // ---------------------------------------------------------------------------
 
 const app = document.getElementById("app")!;
@@ -33,10 +40,7 @@ app.innerHTML = `
         <span class="marca-texto"><strong>${MARCA_APP}</strong><span>Nice Photo Store</span></span>
       </div>
       <nav class="nav" id="nav"></nav>
-      <div class="pie-barra">
-        <span class="demo-tag">${icono("alerta", 11)} Prototipo · fase 1</span>
-        <span>Datos simulados · sin servidor</span>
-      </div>
+      <div class="pie-barra" id="pie-barra"></div>
     </aside>
     <main class="contenido">
       <header class="cabecera" id="cabecera"></header>
@@ -47,28 +51,60 @@ app.innerHTML = `
 `;
 
 const nav = document.getElementById("nav")!;
+const pieBarra = document.getElementById("pie-barra")!;
 const cabecera = document.getElementById("cabecera")!;
 const vistaRaiz = document.getElementById("vista")!;
 const pie = document.getElementById("pie")!;
 
-let vistaMontada: VistaPanel | null = null;
-let vistaActual: EstadoApp["navegacion"] | null = null;
+type VistaActiva = VistaPanel | VistaReal;
+
+let vistaMontada: VistaActiva | null = null;
+let vistaMontadaModo: string | null = null;
+let vistaMontadaNav: string | null = null;
 let huellaVista = "";
 
-function huella(e: EstadoApp): string {
+/** Confirmación de finalización en el modo real (id de la PC). */
+let confirmandoReal: string | null = null;
+
+function huellaDemo(e: EstadoApp): string {
   return JSON.stringify({ nav: e.navegacion, pcs: e.pcs, hist: e.historial, tar: e.tarifa, desf: e.desfaseSimMs, conf: e.confirmando });
 }
 
-function pintarNav(e: EstadoApp) {
-  const items: Array<{ id: EstadoApp["navegacion"]; texto: string; ico: Parameters<typeof icono>[0]; cuenta?: number }> = [
-    { id: "panel", texto: "Panel", ico: "monitor" },
-    { id: "historial", texto: "Historial", ico: "historial", cuenta: e.historial.length || undefined },
-    { id: "config", texto: "Configuración", ico: "ajustes" },
+function huellaReal(e: EstadoReal): string {
+  return JSON.stringify({
+    nav: getEstado().navegacion,
+    rol: e.rol,
+    estado: e.estado,
+    err: e.errorRed,
+    hist: e.historial.length,
+    cfg: e.cfg,
+    conf: confirmandoReal,
+    av: e.aviso,
+  });
+}
+
+function modo(): "real" | "demo" {
+  return getReal().modo;
+}
+
+function pintarNav() {
+  const actual = getEstado().navegacion;
+  const r = getReal();
+  const d = getEstado();
+  const items = [
+    { id: "panel" as const, texto: "Panel", ico: "monitor" as const, cuenta: undefined as number | undefined },
+    {
+      id: "historial" as const,
+      texto: "Historial",
+      ico: "historial" as const,
+      cuenta: (modo() === "demo" ? d.historial.length : r.historial.length) || undefined,
+    },
+    { id: "config" as const, texto: "Configuración", ico: "ajustes" as const, cuenta: undefined as number | undefined },
   ];
   nav.innerHTML = items
     .map(
       (it) => `
-      <button class="nav-item ${e.navegacion === it.id ? "activo" : ""}" data-nav="${it.id}" ${e.navegacion === it.id ? 'aria-current="page"' : ""}>
+      <button class="nav-item ${actual === it.id ? "activo" : ""}" data-nav="${it.id}" ${actual === it.id ? 'aria-current="page"' : ""}>
         <span class="ico">${icono(it.ico, 17)}</span>${it.texto}
         ${it.cuenta ? `<span class="cuenta">${it.cuenta}</span>` : ""}
       </button>`,
@@ -76,61 +112,129 @@ function pintarNav(e: EstadoApp) {
     .join("");
 }
 
-function pintarCabecera(e: EstadoApp) {
-  const datos: Record<EstadoApp["navegacion"], { titulo: string; sub: string }> = {
-    panel: { titulo: "Panel", sub: "Estado de las 4 computadoras y cobro estimado por sesión" },
-    historial: { titulo: "Historial", sub: "Sesiones finalizadas en la demo y su importe" },
-    config: { titulo: "Configuración", sub: "Tarifa, tolerancia y datos de la simulación" },
-  };
-  const d = datos[e.navegacion];
+function pintarPieBarra() {
+  const r = getReal();
+  if (r.modo === "demo") {
+    pieBarra.innerHTML = `
+      <span class="demo-tag">${icono("alerta", 11)} Modo demo</span>
+      <span>Datos simulados · sin servidor</span>
+      <button class="btn btn-ghost chico" data-accion-global="ir-real" style="margin-top:6px">${icono("plug", 12)} Volver a modo real</button>`;
+  } else {
+    const conectado = r.token != null && r.estado != null;
+    const sinRed = r.errorRed != null;
+    pieBarra.innerHTML = `
+      <span class="demo-tag ${conectado ? "ok" : sinRed ? "err" : ""}">${icono(conectado ? "wifi" : sinRed ? "wifi-off" : "info", 11)} ${conectado ? "Servidor LAN" : sinRed ? "Sin conexión" : "Modo real"}</span>
+      <span>${conectado ? escapar(r.cfg.servidor || "") : "Configura el servidor en el Panel"}</span>
+      ${
+        r.token
+          ? `<button class="btn btn-ghost chico" data-accion-global="salir" style="margin-top:6px">${icono("candado", 12)} Cerrar sesión</button>`
+          : `<button class="btn btn-ghost chico" data-accion-global="ir-demo" style="margin-top:6px">${icono("alerta", 12)} Usar modo demo</button>`
+      }`;
+  }
+}
+
+function tituloVista(navActual: EstadoApp["navegacion"], demo: boolean): { titulo: string; sub: string } {
+  if (navActual === "panel") {
+    return demo
+      ? { titulo: "Panel", sub: "Estado de las 4 computadoras (demo simulada, sin servidor)" }
+      : { titulo: "Panel", sub: "Estado de las computadoras según el servidor LAN" };
+  }
+  if (navActual === "historial") {
+    return demo
+      ? { titulo: "Historial", sub: "Sesiones finalizadas en la demo y su importe" }
+      : { titulo: "Historial", sub: "Sesiones registradas por el servidor y su importe definitivo" };
+  }
+  return demo
+    ? { titulo: "Configuración", sub: "Tarifa, tolerancia y datos de la simulación" }
+    : { titulo: "Configuración", sub: "Tarifa del servidor, conexión LAN, respaldo y diagnóstico" };
+}
+
+function pintarCabecera() {
+  const d = getEstado();
+  const r = getReal();
+  const t = tituloVista(d.navegacion, r.modo === "demo");
+  let pills: string;
+  if (r.modo === "demo") {
+    pills = `
+      <span class="pill">${icono("alerta", 13)} Servidor <b>· demo sin conexión</b></span>
+      <span class="pill pill-demo">${icono("alerta", 13)} Datos simulados</span>`;
+  } else if (r.errorRed) {
+    pills = `
+      <span class="pill pill-demo">${icono("wifi-off", 13)} Sin conexión <b>· ${escapar(r.errorRed.slice(0, 40))}</b></span>`;
+  } else if (r.token && r.estado) {
+    const seg = r.ultimoSondeo != null ? Math.max(0, Math.floor((Date.now() - r.ultimoSondeo) / 1000)) : null;
+    pills = `
+      <span class="pill">${icono("wifi", 13)} Servidor <b>· ${escapar(r.cfg.servidor)}</b></span>
+      <span class="pill">${icono("usuarios", 13)} ${escapar(r.cfg.usuario)} <b>· ${escapar(r.rol ?? "")}</b></span>
+      ${seg != null ? `<span class="pill">${icono("reloj", 13)} hace <b>${seg} s</b></span>` : ""}`;
+  } else {
+    pills = `
+      <span class="pill">${icono("wifi", 13)} Servidor <b>· sin sesión</b></span>`;
+  }
   cabecera.innerHTML = `
     <div>
-      <h1>${d.titulo}</h1>
-      <p>${d.sub}</p>
+      <h1>${t.titulo}</h1>
+      <p>${t.sub}</p>
     </div>
-    <div class="cabecera-der">
-      <span class="pill" title="En la fase 2 este indicador mostrará la conexión real al servidor">${icono("wifi", 13)} Servidor <b>· demo sin conexión</b></span>
-      <span class="pill pill-demo">${icono("alerta", 13)} Datos simulados</span>
-    </div>`;
+    <div class="cabecera-der">${pills}</div>`;
 }
 
-function crearVista(e: EstadoApp): VistaPanel {
-  if (e.navegacion === "historial") return crearVistaHistorial(e);
-  if (e.navegacion === "config") return crearVistaConfig(e);
-  return crearVistaPanel(e);
+function crearVista(): VistaActiva {
+  const d = getEstado();
+  const r = getReal();
+  if (r.modo === "demo") {
+    if (d.navegacion === "historial") return crearVistaHistorial(d);
+    if (d.navegacion === "config") return crearVistaConfig(d);
+    return crearVistaPanel(d);
+  }
+  if (d.navegacion === "historial") return crearVistaHistorialReal(r);
+  if (d.navegacion === "config") return crearVistaConfigReal(r);
+  return crearVistaPanelReal(r, confirmandoReal);
 }
 
-function pintarVista(e: EstadoApp) {
+function pintarVista() {
   vistaMontada?.desmontar();
-  vistaMontada = crearVista(e);
+  const d = getEstado();
+  vistaMontada = crearVista();
   vistaRaiz.innerHTML = vistaMontada.html();
   vistaMontada.montar(vistaRaiz);
-  vistaActual = e.navegacion;
-  huellaVista = huella(e);
+  vistaMontadaModo = getReal().modo;
+  vistaMontadaNav = d.navegacion;
+  huellaVista = getReal().modo === "demo" ? huellaDemo(getEstado()) : huellaReal(getReal());
 }
 
-function pintarPie(e: EstadoApp) {
-  const total = e.historial.reduce((a, s) => a + s.importe_ves, 0);
-  pie.innerHTML = `<span>Nice Panel Control · prototipo visual fase 1 · v0.1.0</span><span>Historial: ${e.historial.length} sesiones · ${formatearBs(total)} (simulado)</span>`;
+function pintarPie() {
+  const r = getReal();
+  const d = getEstado();
+  if (r.modo === "demo") {
+    const total = d.historial.reduce((a, s) => a + s.importe_ves, 0);
+    pie.innerHTML = `<span>Nice Panel Control · modo demo (datos simulados) · v0.1.0</span><span>Historial: ${d.historial.length} sesiones · ${formatearBs(total)} (simulado)</span>`;
+  } else {
+    const h = r.historial;
+    const total = h.reduce((a, s) => a + s.importe_ves, 0);
+    pie.innerHTML = `<span>Nice Panel Control · v0.1.0 · servidor LAN</span><span>${r.token ? `Historial: ${h.length} sesiones · ${formatearBs(total)}` : "Sin sesión de administrador"}</span>`;
+  }
 }
 
 function refrescar() {
-  const e = getEstado();
-  pintarNav(e);
-  pintarCabecera(e);
-  if (e.navegacion !== vistaActual) {
-    pintarVista(e);
-  } else if (huella(e) !== huellaVista) {
-    // Cambios de estado: reconstruir vista. Si el foco estaba en un campo de
-    // Configuración, se conserva por `data-campo`.
+  const r = getReal();
+  const d = getEstado();
+  pintarNav();
+  pintarCabecera();
+  pintarPieBarra();
+  const cambioAlgo =
+    vistaMontadaModo !== r.modo ||
+    vistaMontadaNav !== d.navegacion ||
+    (r.modo === "demo" ? huellaDemo(d) !== huellaVista : huellaReal(r) !== huellaVista);
+  if (cambioAlgo) {
     const foco = (document.activeElement as HTMLElement | null)?.dataset?.campo ?? null;
-    pintarVista(e);
+    pintarVista();
     if (foco) {
       const el = vistaRaiz.querySelector<HTMLInputElement>(`[data-campo="${foco}"]`);
       el?.focus();
     }
   }
-  pintarPie(e);
+  pintarPie();
 }
 
 nav.addEventListener("click", (ev) => {
@@ -138,21 +242,43 @@ nav.addEventListener("click", (ev) => {
   if (el) navegar(el.dataset.nav as EstadoApp["navegacion"]);
 });
 
+// Acciones globales del pie de la barra lateral (cambio de modo / cierre de sesión).
+document.addEventListener("click", async (ev) => {
+  const el = (ev.target as HTMLElement).closest("[data-accion-global]") as HTMLElement | null;
+  if (!el) return;
+  const accion = el.dataset.accionGlobal;
+  if (accion === "ir-demo") cambiarModo("demo");
+  else if (accion === "ir-real") cambiarModo("real");
+  else if (accion === "salir") {
+    const m = await import("./lib/real");
+    m.salir();
+    toast("Sesión cerrada", "info");
+  }
+});
+
+// La vista real pide confirmación de fin; el modal la devuelve aquí.
+(window as unknown as Record<string, unknown>).__niceConfirmar = (id: string | null) => {
+  confirmandoReal = id;
+  refrescar();
+};
+(window as unknown as Record<string, unknown>).__niceIrDemo = () => cambiarModo("demo");
+(window as unknown as Record<string, unknown>).__niceIrReal = () => cambiarModo("real");
+
 suscribir(refrescar);
+suscribirReal(refrescar);
 
 // Primera pintura (la app queda lista DEBAJO del splash; no se bloquea).
 refrescar();
 
 // Pantalla de carga inicial: ligera, con CSS. La "carga real" consulta la
-// tarifa a Rust (Tauri) y, en fase 1, no hay servidor LAN al que conectarse.
-// Si algo falla, el splash muestra el error con Reintentar / modo local.
+// tarifa a Rust (Tauri) y la configuración guardada del panel.
 crearSplash({
   alCargar: async () => {
     await tarifaDelBackend();
+    await cargarConfig();
     refrescar();
   },
   alListo: () => {
-    // La app ya estaba montada; solo se deja notar que el arranque terminó.
     document.body.dataset.cargado = "1";
   },
 });

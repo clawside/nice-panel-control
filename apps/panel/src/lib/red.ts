@@ -1,0 +1,119 @@
+// Puente con el backend Tauri (fase 4).
+//
+// Regla de diseño: el panel NO calcula importes oficiales ni hace TLS por su
+// cuenta. Todo lo que tenga que ver con el servidor (estado, iniciar,
+// finalizar, historial, tarifa) pasa por comandos Rust que usan el cliente
+// LAN con la huella fijada. Aquí solo se tipan esas respuestas.
+//
+// En un navegador normal sin Tauri (`hayTauri() === false`) no hay servidor:
+// el panel solo puede funcionar en MODO DEMO.
+
+export interface TarifaDto {
+  precio_bloque_ves: number;
+  minutos_bloque: number;
+  tolerancia_min: number;
+  minimo_ves: number;
+}
+
+export interface SesionResumen {
+  id: string;
+  pc_id: string;
+  inicio: string; // RFC 3339 UTC
+  duracion_acreditada_seg: number;
+  bloques: number;
+  importe_ves: number;
+  tarifa: TarifaDto;
+  interrumpida: boolean;
+}
+
+export type EstadoPc = "disponible" | "en_uso" | "desconectada" | "interrumpida";
+
+export interface PcServidor {
+  id: string;
+  nombre: string;
+  estado: EstadoPc;
+  ultimo_latido: string | null;
+  sesion_activa: SesionResumen | null;
+}
+
+export interface EstadoResp {
+  api_version: number;
+  servidor_version: string;
+  servidor_hora: string;
+  tarifa_vigente: TarifaDto;
+  pcs: PcServidor[];
+}
+
+export interface SaludResp {
+  ok: boolean;
+  api_version: number;
+  servidor_version: string;
+  servidor_hora: string;
+  modo_inseguro: boolean;
+}
+
+export interface LoginResp {
+  token: string;
+  usuario: string;
+  rol: "admin" | "operador";
+  expira_en_seg: number;
+}
+
+export interface IniciarSesionResp {
+  sesion: SesionResumen;
+  repetida: boolean;
+}
+
+export interface FinalizarSesionResp {
+  sesion: SesionResumen;
+  importe_final_ves: number;
+  bloques: number;
+  duracion_seg: number;
+  repetida: boolean;
+}
+
+export interface SesionHistorial {
+  id: string;
+  pc_id: string;
+  pc_nombre: string;
+  inicio: string;
+  fin: string;
+  duracion_seg: number;
+  bloques: number;
+  importe_ves: number;
+  tarifa: TarifaDto;
+  operador_inicio: string | null;
+  operador_fin: string | null;
+  estado: "cerrada" | "interrumpida" | "reconciliada" | "anulada" | "activa";
+}
+
+export interface ConfigPanel {
+  servidor: string;
+  huella_cert: string;
+  usuario: string;
+  modo_demo: boolean;
+}
+
+export function hayTauri(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+async function invocar<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  if (!hayTauri()) throw new Error("sin backend Tauri (ventana de navegador)");
+  const mod = await import("@tauri-apps/api/core");
+  return mod.invoke<T>(cmd, args);
+}
+
+export const panelConfig = () => invocar<ConfigPanel>("panel_config");
+export const panelGuardarConfig = (cfg: ConfigPanel) => invocar<void>("panel_guardar_config", { cfg });
+export const panelProbarConexion = (cfg: ConfigPanel) => invocar<SaludResp>("panel_probar_conexion", { cfg });
+export const panelLogin = (cfg: ConfigPanel, usuario: string, password: string) =>
+  invocar<LoginResp>("panel_login", { cfg, usuario, password });
+export const panelEstado = (cfg: ConfigPanel, token: string) => invocar<EstadoResp>("panel_estado", { cfg, token });
+export const panelIniciar = (cfg: ConfigPanel, token: string, pcId: string, idempotencyKey: string) =>
+  invocar<IniciarSesionResp>("panel_iniciar", { cfg, token, pcId, idempotencyKey });
+export const panelFinalizar = (cfg: ConfigPanel, token: string, sesionId: string, idempotencyKey: string) =>
+  invocar<FinalizarSesionResp>("panel_finalizar", { cfg, token, sesionId, idempotencyKey });
+export const panelHistorial = (cfg: ConfigPanel, token: string) => invocar<SesionHistorial[]>("panel_historial", { cfg, token });
+export const panelCambiarTarifa = (cfg: ConfigPanel, token: string, tarifa: TarifaDto) =>
+  invocar<TarifaDto>("panel_cambiar_tarifa", { cfg, token, tarifa });
