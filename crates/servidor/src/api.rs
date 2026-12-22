@@ -1,0 +1,427 @@
+//! API LAN de `ciber-servidor` (Axum) — FASE 2.
+//!
+//! Escucha solo en la interfaz/puerto configurados (LAN). TLS con certificado
+//! autofirmado generado en el servidor: el panel/agente fija la huella SHA-256
+//! del certificado (opción A de enrolamiento). `--dev-insecure` (HTTP plano)
+//! solo se permite en loopback (localhost), nunca en la LAN.
+
+use crate::auth;
+use crate::db::{self, Error};
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use chrono::{DateTime, Utc};
+use ciber_protocolo::{
+    CambiarTarifaReq, ErrorApi, EstadoPc, EstadoResp, FinalizarSesionReq, FinalizarSesionResp,
+    HeartbeatAgente, HeartbeatResp, IniciarSesionReq, IniciarSesionResp, LoginReq, LoginResp, Rol,
+    SaludResp, SesionHistorial, TarifaDto, API_VERSION,
+};
+use ciber_tarifa::Tarifa;
+use rusqlite::Connection;
+use serde::Deserialize;
+use std::sync::{Arc, Mutex};
+
+pub const SERVIDOR_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Estado compartido de la API.
+pub struct AppState {
+    /// SQLite protegido por mutex: operaciones cortas, un solo escritor.
+    pub db: Mutex<Connection>,
+    pub modo_inseguro: bool,
+}
+
+pub type SharedState = Arc<AppState>;
+
+/// Convierte un fallo de dominio en respuesta HTTP con `ErrorApi`.
+fn respuesta_error(e: Error) -> Response {
+    let (codigo, msg) = match &e {
+        Error::NoEncontrado(s) => (StatusCode::NOT_FOUND, s.clone()),
+        Error::Conflicto(s) => (StatusCode::CONFLICT, s.clone()),
+        Error::NoAutorizado(s) => (StatusCode::UNAUTHORIZED, s.clone()),
+        Error::Invalido(s) => (StatusCode::BAD_REQUEST, s.clone()),
+        Error::Base(s) => (StatusCode::INTERNAL_SERVER_ERROR, s.clone()),
+    };
+    (
+        codigo,
+        Json(ErrorApi {
+            error: codigo.to_string(),
+            detalle: Some(msg),
+            codigo: codigo.as_u16(),
+        }),
+    )
+        .into_response()
+}
+
+/// Extrae el token `Authorization: Bearer <token>`.
+fn bearer(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .map(|s| s.trim().to_string())
+}
+
+/// Exige token admin válido; devuelve (usuario, rol).
+fn exigir_admin(state: &AppState, headers: &HeaderMap) -> Result<(String, String), Error> {
+    let token = bearer(headers).ok_or_else(|| Error::NoAutorizado("falta Authorization".into()))?;
+    let conn = state.db.lock().map_err(|_| Error::Base("mutex".into()))?;
+    auth::validar_token_admin(&conn, &token)
+}
+
+fn exigir_admin_role(state: &AppState, headers: &HeaderMap) -> Result<(String, String), Error> {
+    let (u, r) = exigir_admin(state, headers)?;
+    if r != "admin" {
+        return Err(Error::NoAutorizado("se requiere rol admin".into()));
+    }
+    Ok((u, r))
+}
+
+fn tarifa_a_dto(t: &Tarifa) -> TarifaDto {
+    TarifaDto {
+        precio_bloque_ves: t.precio_bloque_ves,
+        minutos_bloque: t.minutos_bloque,
+        tolerancia_min: t.tolerancia_min,
+        minimo_ves: t.minimo_ves,
+    }
+}
+
+fn dto_a_tarifa(d: &TarifaDto) -> Tarifa {
+    Tarifa {
+        precio_bloque_ves: d.precio_bloque_ves,
+        minutos_bloque: d.minutos_bloque,
+        tolerancia_min: d.tolerancia_min,
+        minimo_ves: d.minimo_ves,
+    }
+}
+
+fn rol_de(s: &str) -> Rol {
+    if s == "admin" {
+        Rol::Admin
+    } else {
+        Rol::Operador
+    }
+}
+
+/// Sanitiza texto que venga de fuera antes de guardarlo/registrarlo: sin
+/// caracteres de control (excepto espacio) y con límite de longitud.
+fn sanitizar(s: &str, max: usize) -> String {
+    s.chars()
+        .filter(|c| !c.is_control() || *c == ' ' || *c == '\n' || *c == '\t')
+        .take(max)
+        .collect()
+}
+
+// --- Handlers -------------------------------------------------------------
+
+async fn salud(State(state): State<SharedState>) -> Json<SaludResp> {
+    Json(SaludResp {
+        ok: true,
+        api_version: API_VERSION,
+        servidor_version: SERVIDOR_VERSION.into(),
+        servidor_hora: Utc::now(),
+        modo_inseguro: state.modo_inseguro,
+    })
+}
+
+async fn login(State(state): State<SharedState>, Json(req): Json<LoginReq>) -> Response {
+    let usuario = sanitizar(req.usuario.trim(), 64);
+    let conn = match state.db.lock() {
+        Ok(c) => c,
+        Err(_) => return respuesta_error(Error::Base("mutex".into())),
+    };
+    match auth::login(&conn, &usuario, &req.password) {
+        Ok(s) => Json(LoginResp {
+            token: s.token,
+            usuario: s.usuario,
+            rol: rol_de(&s.rol),
+            expira_en_seg: s.expira_en_seg,
+        })
+        .into_response(),
+        Err(e) => respuesta_error(e),
+    }
+}
+
+async fn estado(State(state): State<SharedState>, headers: HeaderMap) -> Response {
+    if let Err(e) = exigir_admin(&state, &headers) {
+        return respuesta_error(e);
+    }
+    let conn = match state.db.lock() {
+        Ok(c) => c,
+        Err(_) => return respuesta_error(Error::Base("mutex".into())),
+    };
+    let tarifa = match db::tarifa_vigente(&conn) {
+        Ok(t) => t,
+        Err(e) => return respuesta_error(e),
+    };
+    let pcs = match db::listar_pcs(&conn, Utc::now()) {
+        Ok(p) => p,
+        Err(e) => return respuesta_error(e),
+    };
+    Json(EstadoResp {
+        api_version: API_VERSION,
+        servidor_version: SERVIDOR_VERSION.into(),
+        servidor_hora: Utc::now(),
+        tarifa_vigente: tarifa_a_dto(&tarifa),
+        pcs,
+    })
+    .into_response()
+}
+
+async fn iniciar_sesion(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Json(req): Json<IniciarSesionReq>,
+) -> Response {
+    let (usuario, _rol) = match exigir_admin(&state, &headers) {
+        Ok(x) => x,
+        Err(e) => return respuesta_error(e),
+    };
+    let pc = sanitizar(req.pc_id.trim(), 64);
+    let key = sanitizar(req.idempotency_key.trim(), 128);
+    if pc.is_empty() || key.is_empty() {
+        return respuesta_error(Error::Invalido(
+            "pc_id e idempotency_key son obligatorios".into(),
+        ));
+    }
+    let conn = match state.db.lock() {
+        Ok(c) => c,
+        Err(_) => return respuesta_error(Error::Base("mutex".into())),
+    };
+    match db::iniciar_sesion(&conn, &pc, &usuario, &key, Utc::now()) {
+        Ok(r) => Json(IniciarSesionResp {
+            sesion: r.sesion,
+            repetida: r.repetida,
+        })
+        .into_response(),
+        Err(e) => respuesta_error(e),
+    }
+}
+
+async fn finalizar_sesion(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Json(req): Json<FinalizarSesionReq>,
+) -> Response {
+    let (usuario, _rol) = match exigir_admin(&state, &headers) {
+        Ok(x) => x,
+        Err(e) => return respuesta_error(e),
+    };
+    let sid = sanitizar(req.sesion_id.trim(), 128);
+    let key = sanitizar(req.idempotency_key.trim(), 128);
+    if sid.is_empty() || key.is_empty() {
+        return respuesta_error(Error::Invalido(
+            "sesion_id e idempotency_key son obligatorios".into(),
+        ));
+    }
+    let conn = match state.db.lock() {
+        Ok(c) => c,
+        Err(_) => return respuesta_error(Error::Base("mutex".into())),
+    };
+    // El servidor es la autoridad del tiempo: usa la duración acreditada que
+    // él mismo persistió (más el tramo verificado por heartbeat). El cliente
+    // no envía duración ni importe.
+    let duracion = match db::duracion_acreditada(&conn, &sid) {
+        Ok(d) => d,
+        Err(e) => return respuesta_error(e),
+    };
+    match db::finalizar_sesion(&conn, &sid, &usuario, &key, duracion) {
+        Ok(r) => Json(FinalizarSesionResp {
+            sesion: r.sesion,
+            importe_final_ves: r.importe_final_ves,
+            bloques: r.bloques,
+            duracion_seg: r.duracion_seg,
+            repetida: r.repetida,
+        })
+        .into_response(),
+        Err(e) => respuesta_error(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct FiltroHistorial {
+    pc_id: Option<String>,
+    desde: Option<String>,
+    hasta: Option<String>,
+}
+
+async fn historial(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Query(f): Query<FiltroHistorial>,
+) -> Response {
+    if let Err(e) = exigir_admin(&state, &headers) {
+        return respuesta_error(e);
+    }
+    let parse = |s: &Option<String>| -> Result<Option<DateTime<Utc>>, Error> {
+        match s {
+            None => Ok(None),
+            Some(v) if v.trim().is_empty() => Ok(None),
+            Some(v) => DateTime::parse_from_rfc3339(v.trim())
+                .map(|d| Some(d.with_timezone(&Utc)))
+                .map_err(|_| Error::Invalido(format!("fecha inválida: {v}"))),
+        }
+    };
+    let (desde, hasta) = match (parse(&f.desde), parse(&f.hasta)) {
+        (Ok(a), Ok(b)) => (a, b),
+        (Err(e), _) | (_, Err(e)) => return respuesta_error(e),
+    };
+    let pc = f.pc_id.as_deref().map(|s| sanitizar(s.trim(), 64));
+    let conn = match state.db.lock() {
+        Ok(c) => c,
+        Err(_) => return respuesta_error(Error::Base("mutex".into())),
+    };
+    match db::historial(&conn, pc.as_deref(), desde, hasta) {
+        Ok(h) => Json::<Vec<SesionHistorial>>(h).into_response(),
+        Err(e) => respuesta_error(e),
+    }
+}
+
+async fn get_tarifa(State(state): State<SharedState>, headers: HeaderMap) -> Response {
+    if let Err(e) = exigir_admin(&state, &headers) {
+        return respuesta_error(e);
+    }
+    let conn = match state.db.lock() {
+        Ok(c) => c,
+        Err(_) => return respuesta_error(Error::Base("mutex".into())),
+    };
+    match db::tarifa_vigente(&conn) {
+        Ok(t) => Json(tarifa_a_dto(&t)).into_response(),
+        Err(e) => respuesta_error(e),
+    }
+}
+
+async fn cambiar_tarifa(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Json(req): Json<CambiarTarifaReq>,
+) -> Response {
+    let (usuario, _) = match exigir_admin_role(&state, &headers) {
+        Ok(x) => x,
+        Err(e) => return respuesta_error(e),
+    };
+    let tarifa = dto_a_tarifa(&req.tarifa);
+    let conn = match state.db.lock() {
+        Ok(c) => c,
+        Err(_) => return respuesta_error(Error::Base("mutex".into())),
+    };
+    match db::cambiar_tarifa(&conn, &tarifa, &usuario) {
+        Ok(t) => Json(tarifa_a_dto(&t)).into_response(),
+        Err(e) => respuesta_error(e),
+    }
+}
+
+/// Heartbeat del agente (autenticado con su propio token, no con token admin).
+async fn heartbeat(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Json(req): Json<HeartbeatAgente>,
+) -> Response {
+    let token = match bearer(&headers) {
+        Some(t) => t,
+        None => return respuesta_error(Error::NoAutorizado("falta Authorization".into())),
+    };
+    let conn = match state.db.lock() {
+        Ok(c) => c,
+        Err(_) => return respuesta_error(Error::Base("mutex".into())),
+    };
+    let pc_token = match auth::validar_token_agente(&conn, &token) {
+        Ok(p) => p,
+        Err(e) => return respuesta_error(e),
+    };
+    // Un agente solo puede latir por su propia PC.
+    if pc_token != req.pc_id {
+        return respuesta_error(Error::NoAutorizado(
+            "el token del agente no corresponde a esa PC".into(),
+        ));
+    }
+    let version = sanitizar(req.version.trim(), 32);
+    match db::heartbeat_agente(&conn, &req.pc_id, &version, Utc::now()) {
+        Ok((sesion, instruccion)) => Json(HeartbeatResp {
+            sesion_activa: sesion,
+            instruccion,
+        })
+        .into_response(),
+        Err(e) => respuesta_error(e),
+    }
+}
+
+async fn pc_por_id(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(e) = exigir_admin(&state, &headers) {
+        return respuesta_error(e);
+    }
+    let conn = match state.db.lock() {
+        Ok(c) => c,
+        Err(_) => return respuesta_error(Error::Base("mutex".into())),
+    };
+    match db::listar_pcs(&conn, Utc::now()) {
+        Ok(pcs) => match pcs.into_iter().find(|p| p.id == id) {
+            Some(p) => Json(p).into_response(),
+            None => respuesta_error(Error::NoEncontrado(format!("PC {id}"))),
+        },
+        Err(e) => respuesta_error(e),
+    }
+}
+
+/// Comprueba si una PC existe (para marcar desconectadas sin agente).
+pub fn estado_pc(pcs: &[ciber_protocolo::Pc], id: &str) -> Option<EstadoPc> {
+    pcs.iter().find(|p| p.id == id).map(|p| p.estado)
+}
+
+/// Construye el router de la API.
+pub fn router(state: SharedState) -> Router {
+    Router::new()
+        .route("/api/v1/salud", get(salud))
+        .route("/api/v1/auth/login", post(login))
+        .route("/api/v1/estado", get(estado))
+        .route("/api/v1/pcs/{id}", get(pc_por_id))
+        .route("/api/v1/sesiones/iniciar", post(iniciar_sesion))
+        .route("/api/v1/sesiones/finalizar", post(finalizar_sesion))
+        .route("/api/v1/historial", get(historial))
+        .route("/api/v1/tarifa", get(get_tarifa).post(cambiar_tarifa))
+        .route("/api/v1/agente/heartbeat", post(heartbeat))
+        .with_state(state)
+}
+
+/// Crea un estado de servidor con conexión a memoria (tests).
+pub fn estado_memoria(modo_inseguro: bool) -> SharedState {
+    let conn = db::abrir_memoria().expect("sqlite en memoria");
+    Arc::new(AppState {
+        db: Mutex::new(conn),
+        modo_inseguro,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitiza_controles_y_longitud() {
+        let s = sanitizar("PC-01\u{0000}\u{0007} sucio", 64);
+        assert!(!s.contains('\u{0000}'));
+        assert!(s.contains("PC-01"));
+        assert!(sanitizar(&"x".repeat(500), 64).len() == 64);
+    }
+
+    #[test]
+    fn bearer_lee_token() {
+        let mut h = HeaderMap::new();
+        h.insert(
+            axum::http::header::AUTHORIZATION,
+            "Bearer abc123".parse().unwrap(),
+        );
+        assert_eq!(bearer(&h).as_deref(), Some("abc123"));
+    }
+
+    #[test]
+    fn rol_de_string() {
+        assert_eq!(rol_de("admin"), Rol::Admin);
+        assert_eq!(rol_de("operador"), Rol::Operador);
+    }
+}

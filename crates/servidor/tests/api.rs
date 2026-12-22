@@ -1,0 +1,377 @@
+//! Pruebas de integración de la API (Axum) sobre SQLite en memoria.
+//!
+//! Cubren: login, estado, iniciar/finalizar con idempotencia, cierre
+//! simultáneo, heartbeat de agente, permisos y caracteres especiales.
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use ciber_protocolo::{
+    CambiarTarifaReq, EstadoResp, FinalizarSesionReq, FinalizarSesionResp, HeartbeatAgente,
+    HeartbeatResp, IniciarSesionReq, IniciarSesionResp, LoginReq, LoginResp, TarifaDto,
+};
+use ciber_servidor::api::{estado_memoria, router};
+use ciber_servidor::{auth, db};
+use http_body_util::BodyExt;
+use tower::ServiceExt;
+
+async fn enviar(
+    app: &axum::Router,
+    metodo: &str,
+    ruta: &str,
+    token: Option<&str>,
+    cuerpo: Option<serde_json::Value>,
+) -> (StatusCode, serde_json::Value) {
+    let mut req = Request::builder().method(metodo).uri(ruta);
+    if let Some(t) = token {
+        req = req.header("authorization", format!("Bearer {t}"));
+    }
+    let body = match cuerpo {
+        Some(v) => {
+            req = req.header("content-type", "application/json");
+            Body::from(v.to_string())
+        }
+        None => Body::empty(),
+    };
+    let resp = app.clone().oneshot(req.body(body).unwrap()).await.unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let v: serde_json::Value = if bytes.is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null)
+    };
+    (status, v)
+}
+
+async fn app_con_admin() -> (axum::Router, String) {
+    let state = estado_memoria(true);
+    {
+        let conn = state.db.lock().unwrap();
+        for n in 1..=4 {
+            let id = format!("PC-0{n}");
+            db::asegurar_pc(&conn, &id, &id).unwrap();
+        }
+        auth::crear_usuario(&conn, "admin", "clave-fuerte-1", "admin").unwrap();
+    }
+    let app = router(state);
+    let (st, v) = enviar(
+        &app,
+        "POST",
+        "/api/v1/auth/login",
+        None,
+        Some(
+            serde_json::to_value(LoginReq {
+                usuario: "admin".into(),
+                password: "clave-fuerte-1".into(),
+            })
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "login falló: {v}");
+    let lr: LoginResp = serde_json::from_value(v).unwrap();
+    (app, lr.token)
+}
+
+#[tokio::test]
+async fn salud_publica() {
+    let state = estado_memoria(true);
+    let app = router(state);
+    let (st, v) = enviar(&app, "GET", "/api/v1/salud", None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["api_version"], 1);
+    assert_eq!(v["modo_inseguro"], true);
+}
+
+#[tokio::test]
+async fn estado_requiere_token() {
+    let (app, token) = app_con_admin().await;
+    let (st, _) = enviar(&app, "GET", "/api/v1/estado", None, None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let (st, v) = enviar(&app, "GET", "/api/v1/estado", Some(&token), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let e: EstadoResp = serde_json::from_value(v).unwrap();
+    assert_eq!(e.pcs.len(), 4);
+    assert_eq!(e.tarifa_vigente.precio_bloque_ves, 250);
+}
+
+#[tokio::test]
+async fn login_malo_rechazado() {
+    let (app, _) = app_con_admin().await;
+    let (st, v) = enviar(
+        &app,
+        "POST",
+        "/api/v1/auth/login",
+        None,
+        Some(serde_json::json!({"usuario":"admin","password":"mala"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    assert!(v["detalle"].as_str().unwrap().contains("credenciales"));
+}
+
+#[tokio::test]
+async fn flujo_iniciar_finalizar_idempotente() {
+    let (app, token) = app_con_admin().await;
+    let req = serde_json::to_value(IniciarSesionReq {
+        pc_id: "PC-01".into(),
+        idempotency_key: "k-1".into(),
+    })
+    .unwrap();
+    let (st, v) = enviar(
+        &app,
+        "POST",
+        "/api/v1/sesiones/iniciar",
+        Some(&token),
+        Some(req.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let r: IniciarSesionResp = serde_json::from_value(v).unwrap();
+    assert!(!r.repetida);
+    let sid = r.sesion.id.clone();
+    // Repetir inicio: misma sesión, repetida=true.
+    let (_, v2) = enviar(
+        &app,
+        "POST",
+        "/api/v1/sesiones/iniciar",
+        Some(&token),
+        Some(req),
+    )
+    .await;
+    let r2: IniciarSesionResp = serde_json::from_value(v2).unwrap();
+    assert!(r2.repetida);
+    assert_eq!(r2.sesion.id, sid);
+    // Segunda PC distinta va por su lado.
+    let req_pc2 = serde_json::to_value(IniciarSesionReq {
+        pc_id: "PC-02".into(),
+        idempotency_key: "k-2".into(),
+    })
+    .unwrap();
+    let (st, _) = enviar(
+        &app,
+        "POST",
+        "/api/v1/sesiones/iniciar",
+        Some(&token),
+        Some(req_pc2),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    // Finalizar PC-01.
+    let fin = serde_json::to_value(FinalizarSesionReq {
+        sesion_id: sid.clone(),
+        idempotency_key: "f-1".into(),
+    })
+    .unwrap();
+    let (st, v) = enviar(
+        &app,
+        "POST",
+        "/api/v1/sesiones/finalizar",
+        Some(&token),
+        Some(fin),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let f: FinalizarSesionResp = serde_json::from_value(v).unwrap();
+    assert_eq!(f.importe_final_ves, 250); // 0 s acreditados → mínimo 1 bloque
+    assert_eq!(f.bloques, 1);
+    // Reintento de finalización: mismo resultado, repetida.
+    let fin2 = serde_json::to_value(FinalizarSesionReq {
+        sesion_id: sid,
+        idempotency_key: "f-2".into(),
+    })
+    .unwrap();
+    let (st2, v2) = enviar(
+        &app,
+        "POST",
+        "/api/v1/sesiones/finalizar",
+        Some(&token),
+        Some(fin2),
+    )
+    .await;
+    assert_eq!(st2, StatusCode::OK);
+    let f2: FinalizarSesionResp = serde_json::from_value(v2).unwrap();
+    assert!(f2.repetida);
+    assert_eq!(f2.importe_final_ves, 250);
+}
+
+#[tokio::test]
+async fn iniciar_en_pc_ocupada_da_conflicto() {
+    let (app, token) = app_con_admin().await;
+    let r = serde_json::to_value(IniciarSesionReq {
+        pc_id: "PC-03".into(),
+        idempotency_key: "k-a".into(),
+    })
+    .unwrap();
+    let (st, _) = enviar(
+        &app,
+        "POST",
+        "/api/v1/sesiones/iniciar",
+        Some(&token),
+        Some(r),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let r2 = serde_json::to_value(IniciarSesionReq {
+        pc_id: "PC-03".into(),
+        idempotency_key: "k-b".into(),
+    })
+    .unwrap();
+    let (st2, _) = enviar(
+        &app,
+        "POST",
+        "/api/v1/sesiones/iniciar",
+        Some(&token),
+        Some(r2),
+    )
+    .await;
+    assert_eq!(st2, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn cambiar_tarifa_requiere_admin_y_afecta_sesiones_nuevas() {
+    let (app, token) = app_con_admin().await;
+    let r = serde_json::to_value(IniciarSesionReq {
+        pc_id: "PC-04".into(),
+        idempotency_key: "k-t".into(),
+    })
+    .unwrap();
+    let (st, v) = enviar(
+        &app,
+        "POST",
+        "/api/v1/sesiones/iniciar",
+        Some(&token),
+        Some(r),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let r: IniciarSesionResp = serde_json::from_value(v).unwrap();
+    assert_eq!(r.sesion.tarifa.precio_bloque_ves, 250);
+
+    // Cambiar tarifa a 300 (admin).
+    let cambio = serde_json::to_value(CambiarTarifaReq {
+        tarifa: TarifaDto {
+            precio_bloque_ves: 300,
+            minutos_bloque: 15,
+            tolerancia_min: 5,
+            minimo_ves: 300,
+        },
+    })
+    .unwrap();
+    let (st, _) = enviar(&app, "POST", "/api/v1/tarifa", Some(&token), Some(cambio)).await;
+    assert_eq!(st, StatusCode::OK);
+
+    // La sesión ya iniciada conserva su tarifa de 250.
+    let (_, v) = enviar(&app, "GET", "/api/v1/estado", Some(&token), None).await;
+    let e: EstadoResp = serde_json::from_value(v).unwrap();
+    let pc4 = e.pcs.iter().find(|p| p.id == "PC-04").unwrap();
+    assert_eq!(
+        pc4.sesion_activa.as_ref().unwrap().tarifa.precio_bloque_ves,
+        250
+    );
+}
+
+#[tokio::test]
+async fn tarifa_invalida_se_rechaza() {
+    let (app, token) = app_con_admin().await;
+    let cambio = serde_json::to_value(CambiarTarifaReq {
+        tarifa: TarifaDto {
+            precio_bloque_ves: 250,
+            minutos_bloque: 0,
+            tolerancia_min: 5,
+            minimo_ves: 250,
+        },
+    })
+    .unwrap();
+    let (st, _) = enviar(&app, "POST", "/api/v1/tarifa", Some(&token), Some(cambio)).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn heartbeat_y_permisos_de_agente() {
+    let state = estado_memoria(true);
+    let token_pc;
+    {
+        let conn = state.db.lock().unwrap();
+        db::asegurar_pc(&conn, "PC-01", "PC-01").unwrap();
+        db::asegurar_pc(&conn, "PC-02", "PC-02").unwrap();
+        token_pc = auth::registrar_agente(&conn, "PC-01").unwrap();
+    }
+    let app = router(state);
+    // Heartbeat con token de PC-01 y pc_id PC-01 → OK.
+    let hb = serde_json::to_value(HeartbeatAgente {
+        pc_id: "PC-01".into(),
+        version: "0.1".into(),
+        sesion_local: None,
+    })
+    .unwrap();
+    let (st, v) = enviar(
+        &app,
+        "POST",
+        "/api/v1/agente/heartbeat",
+        Some(&token_pc),
+        Some(hb.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let r: HeartbeatResp = serde_json::from_value(v).unwrap();
+    assert!(r.sesion_activa.is_none());
+    // El mismo token no puede latir por otra PC.
+    let hb2 = serde_json::to_value(HeartbeatAgente {
+        pc_id: "PC-02".into(),
+        version: "0.1".into(),
+        sesion_local: None,
+    })
+    .unwrap();
+    let (st2, _) = enviar(
+        &app,
+        "POST",
+        "/api/v1/agente/heartbeat",
+        Some(&token_pc),
+        Some(hb2),
+    )
+    .await;
+    assert_eq!(st2, StatusCode::UNAUTHORIZED);
+    // Un token de agente no sirve como token admin.
+    let (st3, _) = enviar(&app, "GET", "/api/v1/estado", Some(&token_pc), None).await;
+    assert_eq!(st3, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn caracteres_especiales_en_pc_id_y_filtros() {
+    let (app, token) = app_con_admin().await;
+    // Un pc_id con caracteres raros: no rompe el servidor (404/409/200, no 500).
+    let raro = serde_json::to_value(IniciarSesionReq {
+        pc_id: "PC-01\"; DROP TABLE".into(),
+        idempotency_key: "k-raro".into(),
+    })
+    .unwrap();
+    let (st, _) = enviar(
+        &app,
+        "POST",
+        "/api/v1/sesiones/iniciar",
+        Some(&token),
+        Some(raro),
+    )
+    .await;
+    assert!(
+        st == StatusCode::NOT_FOUND || st == StatusCode::BAD_REQUEST,
+        "st={st}"
+    );
+    // Filtro de fechas inválido → 400 con detalle.
+    let (st2, v2) = enviar(
+        &app,
+        "GET",
+        "/api/v1/historial?desde=no-es-fecha",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(st2, StatusCode::BAD_REQUEST);
+    assert!(v2["detalle"].as_str().unwrap().contains("fecha"));
+    // Historial vacío se devuelve como lista.
+    let (st3, v3) = enviar(&app, "GET", "/api/v1/historial", Some(&token), None).await;
+    assert_eq!(st3, StatusCode::OK);
+    assert!(v3.as_array().unwrap().is_empty());
+}

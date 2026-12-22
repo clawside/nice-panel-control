@@ -697,6 +697,33 @@ pub fn historial(
     Ok(filas)
 }
 
+/// Duración acreditada de una sesión (segundos). Es la fuente que usa el
+/// servidor al finalizar; el cliente nunca la envía.
+pub fn duracion_acreditada(conn: &Connection, sesion_id: &str) -> Result<u64> {
+    let d: Option<i64> = conn
+        .query_row(
+            "SELECT duracion_acreditada_seg FROM sesiones WHERE id = ?1",
+            params![sesion_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match d {
+        Some(v) => Ok(v.max(0) as u64),
+        None => Err(Error::NoEncontrado(format!("sesión {sesion_id}"))),
+    }
+}
+
+/// Acredita tiempo verificado de una sesión (lo llama el barrido/heartbeat
+/// cuando hay latido reciente). Persistencia frecuente sin facturar de más.
+pub fn acreditar_tiempo(conn: &Connection, sesion_id: &str, segundos: u64) -> Result<()> {
+    conn.execute(
+        "UPDATE sesiones SET duracion_acreditada_seg = ?2, actualizado_en = ?3
+         WHERE id = ?1 AND estado = 'activa' AND ?2 > duracion_acreditada_seg",
+        params![sesion_id, segundos as i64, ts_a_texto(&Utc::now())],
+    )?;
+    Ok(())
+}
+
 /// Aplica un heartbeat de agente: actualiza el latido y devuelve instrucción.
 pub fn heartbeat_agente(
     conn: &Connection,
