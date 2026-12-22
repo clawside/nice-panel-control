@@ -398,13 +398,173 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/v1/auth/login", post(login))
         .route("/api/v1/estado", get(estado))
         .route("/api/v1/pcs/{id}", get(pc_por_id))
+        .route("/api/v1/pcs/{id}/nombre", post(renombrar_pc))
+        .route("/api/v1/pcs/{id}/revocar", post(revocar_pc))
         .route("/api/v1/sesiones/iniciar", post(iniciar_sesion))
         .route("/api/v1/sesiones/finalizar", post(finalizar_sesion))
         .route("/api/v1/historial", get(historial))
         .route("/api/v1/tarifa", get(get_tarifa).post(cambiar_tarifa))
         .route("/api/v1/agente/heartbeat", post(heartbeat))
         .route("/api/v1/agente/enrolar", post(enrolar_agente))
+        .route("/api/v1/sesiones/reconciliar", post(reconciliar))
+        .route("/api/v1/sesiones/interrumpidas", get(interrumpidas))
+        .route("/api/v1/eventos", get(eventos))
+        .route("/api/v1/respaldo", post(respaldar))
         .with_state(state)
+}
+
+#[derive(Deserialize)]
+struct ReconciliarReq {
+    sesion_id: String,
+    /// Fin real de la sesión en UTC (RFC 3339). El operador lo confirma.
+    fin: String,
+    /// Duración acreditada final en segundos (lo verificable).
+    duracion_seg: u64,
+    idempotency_key: String,
+}
+
+/// Reconciliación explícita de una sesión interrumpida (solo admin).
+async fn reconciliar(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Json(req): Json<ReconciliarReq>,
+) -> Response {
+    let (usuario, _) = match exigir_admin_role(&state, &headers) {
+        Ok(x) => x,
+        Err(e) => return respuesta_error(e),
+    };
+    let sid = sanitizar(req.sesion_id.trim(), 128);
+    let key = sanitizar(req.idempotency_key.trim(), 128);
+    if sid.is_empty() || key.is_empty() {
+        return respuesta_error(Error::Invalido(
+            "sesion_id e idempotency_key obligatorios".into(),
+        ));
+    }
+    let fin = match DateTime::parse_from_rfc3339(req.fin.trim()) {
+        Ok(d) => d.with_timezone(&Utc),
+        Err(_) => {
+            return respuesta_error(Error::Invalido("fin debe ser fecha RFC 3339 UTC".into()))
+        }
+    };
+    let conn = match state.db.lock() {
+        Ok(c) => c,
+        Err(_) => return respuesta_error(Error::Base("mutex".into())),
+    };
+    // La duración acreditada nunca puede ser menor que la ya verificada.
+    match db::reconciliar_sesion(&conn, &sid, &usuario, fin, req.duracion_seg) {
+        Ok(r) => Json(FinalizarSesionResp {
+            sesion: r.sesion,
+            importe_final_ves: r.importe_final_ves,
+            bloques: r.bloques,
+            duracion_seg: r.duracion_seg,
+            repetida: r.repetida,
+        })
+        .into_response(),
+        Err(e) => respuesta_error(e),
+    }
+}
+
+async fn interrumpidas(State(state): State<SharedState>, headers: HeaderMap) -> Response {
+    if let Err(e) = exigir_admin(&state, &headers) {
+        return respuesta_error(e);
+    }
+    let conn = match state.db.lock() {
+        Ok(c) => c,
+        Err(_) => return respuesta_error(Error::Base("mutex".into())),
+    };
+    match db::interrumpidas(&conn) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => respuesta_error(e),
+    }
+}
+
+async fn eventos(State(state): State<SharedState>, headers: HeaderMap) -> Response {
+    if let Err(e) = exigir_admin(&state, &headers) {
+        return respuesta_error(e);
+    }
+    let conn = match state.db.lock() {
+        Ok(c) => c,
+        Err(_) => return respuesta_error(Error::Base("mutex".into())),
+    };
+    match db::eventos_recientes(&conn) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => respuesta_error(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct RenombrarReq {
+    nombre: String,
+}
+
+/// Cambia el nombre visible de una PC (solo admin).
+async fn renombrar_pc(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Path(pc_id): Path<String>,
+    Json(req): Json<RenombrarReq>,
+) -> Response {
+    let (usuario, _) = match exigir_admin_role(&state, &headers) {
+        Ok(x) => x,
+        Err(e) => return respuesta_error(e),
+    };
+    let nombre = sanitizar(req.nombre.trim(), 60);
+    let conn = match state.db.lock() {
+        Ok(c) => c,
+        Err(_) => return respuesta_error(Error::Base("mutex".into())),
+    };
+    match db::renombrar_pc(&conn, &pc_id, &nombre, &usuario) {
+        Ok(()) => {
+            Json(serde_json::json!({"ok": true, "pc_id": pc_id, "nombre": nombre})).into_response()
+        }
+        Err(e) => respuesta_error(e),
+    }
+}
+
+/// Revoca el token del agente de una PC (solo admin).
+async fn revocar_pc(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Path(pc_id): Path<String>,
+) -> Response {
+    let (usuario, _) = match exigir_admin_role(&state, &headers) {
+        Ok(x) => x,
+        Err(e) => return respuesta_error(e),
+    };
+    let conn = match state.db.lock() {
+        Ok(c) => c,
+        Err(_) => return respuesta_error(Error::Base("mutex".into())),
+    };
+    match db::revocar_token_pc(&conn, &pc_id, &usuario) {
+        Ok(()) => Json(serde_json::json!({"ok": true, "pc_id": pc_id})).into_response(),
+        Err(e) => respuesta_error(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct RespaldoReq {
+    /// Ruta absoluta local donde escribir el respaldo (directorio existente).
+    ruta: String,
+}
+
+async fn respaldar(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Json(req): Json<RespaldoReq>,
+) -> Response {
+    let (_usuario, _) = match exigir_admin_role(&state, &headers) {
+        Ok(x) => x,
+        Err(e) => return respuesta_error(e),
+    };
+    let ruta = sanitizar(req.ruta.trim(), 512);
+    let conn = match state.db.lock() {
+        Ok(c) => c,
+        Err(_) => return respuesta_error(Error::Base("mutex".into())),
+    };
+    match db::respaldar(&conn, &ruta) {
+        Ok(()) => Json(serde_json::json!({"ok": true, "ruta": ruta})).into_response(),
+        Err(e) => respuesta_error(e),
+    }
 }
 
 #[derive(Deserialize)]

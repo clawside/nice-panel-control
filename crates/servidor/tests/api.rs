@@ -623,3 +623,184 @@ async fn enrolar_agente() {
     .await;
     assert_eq!(st, StatusCode::OK);
 }
+
+// --- Fase 4: reconciliación, respaldo y gestión de PCs --------------------
+
+#[tokio::test]
+async fn reconciliar_sesion_interrumpida() {
+    let state = estado_memoria(true);
+    let app = router(state.clone());
+    {
+        let conn = state.db.lock().unwrap();
+        db::asegurar_pc(&conn, "PC-01", "PC-01").unwrap();
+        auth::crear_usuario(&conn, "admin", "clave-fuerte-1", "admin").unwrap();
+    }
+    let (_, v) = enviar(
+        &app,
+        "POST",
+        "/api/v1/auth/login",
+        None,
+        Some(serde_json::json!({"usuario":"admin","password":"clave-fuerte-1"})),
+    )
+    .await;
+    let token = v["token"].as_str().unwrap().to_string();
+    // Iniciar sesión y marcarla interrumpida (simula barrido sin latido).
+    let (_, v) = enviar(
+        &app,
+        "POST",
+        "/api/v1/sesiones/iniciar",
+        Some(&token),
+        Some(serde_json::json!({"pc_id":"PC-01","idempotency_key":"r-k"})),
+    )
+    .await;
+    let sid = v["sesion"]["id"].as_str().unwrap().to_string();
+    {
+        let conn = state.db.lock().unwrap();
+        db::acreditar_tiempo(&conn, &sid, 15 * 60).unwrap();
+        conn.execute(
+            "UPDATE sesiones SET estado = 'interrumpida' WHERE id = ?1",
+            rusqlite::params![sid],
+        )
+        .unwrap();
+    }
+    // Lista de interrumpidas la incluye.
+    let (st, v) = enviar(
+        &app,
+        "GET",
+        "/api/v1/sesiones/interrumpidas",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v.as_array().unwrap().len(), 1);
+    // Reconciliar con 21:00 acreditados → 500 VES (tarifa congelada 250/15+5).
+    let fin = chrono::Utc::now().to_rfc3339();
+    let (st, v) = enviar(&app, "POST", "/api/v1/sesiones/reconciliar", Some(&token),
+        Some(serde_json::json!({"sesion_id": sid, "fin": fin, "duracion_seg": 21*60, "idempotency_key":"rec-1"}))).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let f: FinalizarSesionResp = serde_json::from_value(v).unwrap();
+    assert_eq!(f.importe_final_ves, 500);
+    assert_eq!(f.bloques, 2);
+    // Ya no aparece como interrumpida; aparece en el historial.
+    let (_, v) = enviar(
+        &app,
+        "GET",
+        "/api/v1/sesiones/interrumpidas",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert!(v.as_array().unwrap().is_empty());
+    let (_, v) = enviar(&app, "GET", "/api/v1/historial", Some(&token), None).await;
+    let h: Vec<serde_json::Value> = serde_json::from_value(v).unwrap();
+    assert_eq!(h.len(), 1);
+    assert_eq!(h[0]["estado"], "reconciliada");
+    assert_eq!(h[0]["importe_ves"], 500);
+    // Reconciliar otra vez → conflicto (ya no está interrumpida).
+    let (st, _) = enviar(&app, "POST", "/api/v1/sesiones/reconciliar", Some(&token),
+        Some(serde_json::json!({"sesion_id": sid, "fin": chrono::Utc::now().to_rfc3339(), "duracion_seg": 60, "idempotency_key":"rec-2"}))).await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    // Evento de auditoría registrado.
+    let (_, v) = enviar(&app, "GET", "/api/v1/eventos", Some(&token), None).await;
+    let ev: Vec<serde_json::Value> = serde_json::from_value(v).unwrap();
+    assert!(ev.iter().any(|e| e["accion"] == "sesion_reconciliada"));
+}
+
+#[tokio::test]
+async fn respaldo_y_restauracion_verificables() {
+    let dir = tempfile::tempdir().unwrap();
+    let ruta_db = dir.path().join("origen.db");
+    let conn = db::abrir(&ruta_db).unwrap();
+    db::asegurar_pc(&conn, "PC-01", "PC-01").unwrap();
+    auth::crear_usuario(&conn, "admin", "clave-fuerte-1", "admin").unwrap();
+    let s = db::iniciar_sesion(&conn, "PC-01", "admin", "bk-1", chrono::Utc::now()).unwrap();
+    db::finalizar_sesion(&conn, &s.sesion.id, "admin", "bk-f", 16 * 60).unwrap();
+    let destino = dir.path().join("respaldo.db");
+    let destino_s = destino.to_str().unwrap().to_string();
+    db::respaldar(&conn, &destino_s).unwrap();
+    assert!(destino.exists());
+    // El respaldo está íntegro y tiene la sesión.
+    let n = db::verificar_respaldo(&destino_s).unwrap();
+    assert_eq!(n, 1);
+    // No se sobrescribe un respaldo existente.
+    assert!(matches!(
+        db::respaldar(&conn, &destino_s),
+        Err(db::Error::Conflicto(_))
+    ));
+    // Restauración: abrir el respaldo y ver el historial.
+    let restaurada = db::abrir(&destino).unwrap();
+    let h = db::historial(&restaurada, None, None, None).unwrap();
+    assert_eq!(h.len(), 1);
+    assert_eq!(h[0].importe_ves, 250);
+}
+
+#[tokio::test]
+async fn renombrar_pc_y_revocar_agente() {
+    let state = estado_memoria(true);
+    let app = router(state.clone());
+    {
+        let conn = state.db.lock().unwrap();
+        db::asegurar_pc(&conn, "PC-01", "PC-01").unwrap();
+        auth::crear_usuario(&conn, "admin", "clave-fuerte-1", "admin").unwrap();
+    }
+    let (_, v) = enviar(
+        &app,
+        "POST",
+        "/api/v1/auth/login",
+        None,
+        Some(serde_json::json!({"usuario":"admin","password":"clave-fuerte-1"})),
+    )
+    .await;
+    let token = v["token"].as_str().unwrap().to_string();
+    // Renombrar.
+    let (st, _) = enviar(
+        &app,
+        "POST",
+        "/api/v1/pcs/PC-01/nombre",
+        Some(&token),
+        Some(serde_json::json!({"nombre":"Ventana 1"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, v) = enviar(&app, "GET", "/api/v1/estado", Some(&token), None).await;
+    let e: EstadoResp = serde_json::from_value(v).unwrap();
+    assert_eq!(
+        e.pcs.iter().find(|p| p.id == "PC-01").unwrap().nombre,
+        "Ventana 1"
+    );
+    // Enrolar y revocar.
+    let (_, v) = enviar(
+        &app,
+        "POST",
+        "/api/v1/agente/enrolar",
+        Some(&token),
+        Some(serde_json::json!({"pc_id":"PC-01"})),
+    )
+    .await;
+    let tok_ag = v["token"].as_str().unwrap().to_string();
+    let (st, _) = enviar(
+        &app,
+        "POST",
+        "/api/v1/pcs/PC-01/revocar",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let hb = serde_json::to_value(HeartbeatAgente {
+        pc_id: "PC-01".into(),
+        version: "0.1".into(),
+        sesion_local: None,
+    })
+    .unwrap();
+    let (st, _) = enviar(
+        &app,
+        "POST",
+        "/api/v1/agente/heartbeat",
+        Some(&tok_ag),
+        Some(hb),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+}

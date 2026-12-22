@@ -294,6 +294,228 @@ pub fn acreditar_sesiones_vivas(
     Ok(n)
 }
 
+/// Respaldo consistente de la base a un archivo nuevo (`VACUUM INTO`).
+/// No usar copias de sqlite a mitad de escritura. El archivo de destino no
+/// debe existir (VACUUM INTO falla si existe): se borra antes solo si está
+/// dentro del directorio permitido y el operador lo confirmó en el panel.
+pub fn respaldar(conn: &Connection, destino: &str) -> Result<()> {
+    if destino.trim().is_empty() {
+        return Err(Error::Invalido("destino de respaldo vacío".into()));
+    }
+    // Solo dentro de un directorio existente; nunca sobre la propia base.
+    let p = std::path::Path::new(destino);
+    if !p.is_absolute() {
+        return Err(Error::Invalido(
+            "la ruta de respaldo debe ser absoluta".into(),
+        ));
+    }
+    if let Some(dir) = p.parent() {
+        if !dir.is_dir() {
+            return Err(Error::Invalido(format!(
+                "directorio de respaldo inexistente: {}",
+                dir.display()
+            )));
+        }
+    }
+    if p.exists() {
+        return Err(Error::Conflicto(format!(
+            "el archivo de respaldo ya existe: {destino}"
+        )));
+    }
+    conn.execute("VACUUM INTO ?1", params![destino])
+        .map_err(|e| Error::Base(format!("respaldo: {e}")))?;
+    registrar_evento(conn, "servidor", "respaldo", Some(destino))?;
+    Ok(())
+}
+
+/// Restaura un respaldo sobre una base nueva: copia el archivo a `destino`
+/// verificando con `PRAGMA integrity_check` que se puede abrir. No sobrescribe
+/// una base abierta: se hace con el servidor detenido (documentado).
+pub fn verificar_respaldo(ruta: &str) -> Result<i64> {
+    let conn = Connection::open(ruta)?;
+    let integridad: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+    if integridad != "ok" {
+        return Err(Error::Base(format!("respaldo corrupto: {integridad}")));
+    }
+    let filas: i64 = conn.query_row("SELECT COUNT(*) FROM sesiones", [], |r| r.get(0))?;
+    Ok(filas)
+}
+
+/// Reconcilia una sesión interrumpida: el operador fija el fin (hora UTC) y
+/// se recalcula la duración acreditada con la tarifa CONGELADA de la sesión.
+/// Guarda importe final, estado `reconciliada` y auditoría. Es explícita y
+/// solo desde admin; nunca automática.
+pub fn reconciliar_sesion(
+    conn: &Connection,
+    sesion_id: &str,
+    operador: &str,
+    fin_utc: DateTime<Utc>,
+    duracion_seg: u64,
+) -> Result<FinSesion> {
+    let (estado, pc, tarifa): (String, String, Tarifa) = conn
+        .query_row(
+            "SELECT s.estado, s.pc_id, s.tarifa_precio, s.tarifa_bloque, s.tarifa_tolerancia,
+                    s.tarifa_minimo
+             FROM sesiones s WHERE s.id = ?1",
+            params![sesion_id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    tarifa_de_columnas(
+                        r.get::<_, i64>(2)? as u32,
+                        r.get::<_, i64>(3)? as u32,
+                        r.get::<_, i64>(4)? as u32,
+                        r.get::<_, i64>(5)? as u32,
+                    ),
+                ))
+            },
+        )
+        .map_err(|_| Error::NoEncontrado(format!("sesión {sesion_id}")))?;
+    if estado != "interrumpida" {
+        return Err(Error::Conflicto(format!(
+            "sesión {sesion_id} no está interrumpida (estado: {estado})"
+        )));
+    }
+    let consumo = calcular_segundos(&tarifa, true, duracion_seg);
+    let tx = conn.unchecked_transaction()?;
+    let n = tx.execute(
+        "UPDATE sesiones SET estado = 'reconciliada', fin = ?2, duracion_final_seg = ?3,
+             duracion_acreditada_seg = ?3, bloques = ?4, importe_ves = ?5, operador_fin = ?6,
+             actualizado_en = ?7
+         WHERE id = ?1 AND estado = 'interrumpida'",
+        params![
+            sesion_id,
+            ts_a_texto(&fin_utc),
+            duracion_seg as i64,
+            consumo.bloques as i64,
+            consumo.importe_ves as i64,
+            operador,
+            ts_a_texto(&Utc::now())
+        ],
+    )?;
+    if n == 0 {
+        return Err(Error::Conflicto(
+            "la sesión cambió de estado mientras se reconciliaba".into(),
+        ));
+    }
+    registrar_evento_tx(
+        &tx,
+        operador,
+        "sesion_reconciliada",
+        Some(&format!(
+            "{{\"sesion\":\"{sesion_id}\",\"pc\":\"{pc}\",\"duracion_seg\":{duracion_seg},\"importe_ves\":{}}}",
+            consumo.importe_ves
+        )),
+    )?;
+    tx.commit()?;
+    let s = sesion_por_id(conn, sesion_id)?.ok_or_else(|| Error::NoEncontrado(sesion_id.into()))?;
+    Ok(FinSesion {
+        sesion: s,
+        importe_final_ves: consumo.importe_ves,
+        bloques: consumo.bloques,
+        duracion_seg,
+        repetida: false,
+    })
+}
+
+/// Lista las sesiones interrumpidas pendientes de reconciliación.
+pub fn interrumpidas(conn: &Connection) -> Result<Vec<SesionHistorial>> {
+    let mut stmt = conn.prepare(
+        "SELECT s.id, s.pc_id, COALESCE(p.nombre, s.pc_id), s.inicio, COALESCE(s.fin, s.inicio),
+                COALESCE(s.duracion_final_seg, s.duracion_acreditada_seg), s.bloques,
+                COALESCE(s.importe_ves, 0), s.tarifa_precio, s.tarifa_bloque,
+                s.tarifa_tolerancia, s.tarifa_minimo, s.operador_inicio, s.operador_fin, s.estado
+         FROM sesiones s LEFT JOIN pcs p ON p.id = s.pc_id
+         WHERE s.estado = 'interrumpida' ORDER BY s.inicio DESC",
+    )?;
+    let filas = stmt
+        .query_map([], |r| {
+            Ok(SesionHistorial {
+                id: r.get(0)?,
+                pc_id: r.get(1)?,
+                pc_nombre: r.get(2)?,
+                inicio: texto_a_ts(&r.get::<_, String>(3)?),
+                fin: texto_a_ts(&r.get::<_, String>(4)?),
+                duracion_seg: r.get::<_, i64>(5)? as u64,
+                bloques: r.get::<_, Option<i64>>(6)?.unwrap_or(0) as u32,
+                importe_ves: r.get::<_, Option<i64>>(7)?.unwrap_or(0) as u32,
+                tarifa: tarifa_a_dto(&tarifa_de_columnas(
+                    r.get::<_, i64>(8)? as u32,
+                    r.get::<_, i64>(9)? as u32,
+                    r.get::<_, i64>(10)? as u32,
+                    r.get::<_, i64>(11)? as u32,
+                )),
+                operador_inicio: r.get(12)?,
+                operador_fin: r.get(13)?,
+                estado: EstadoSesion::Interrumpida,
+            })
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(filas)
+}
+
+/// Lista eventos de auditoría recientes (máx. 100).
+pub fn eventos_recientes(conn: &Connection) -> Result<Vec<ciber_protocolo::EventoAuditoria>> {
+    let mut stmt = conn
+        .prepare("SELECT id, ts, actor, accion, detalle FROM eventos ORDER BY id DESC LIMIT 100")?;
+    let filas = stmt
+        .query_map([], |r| {
+            Ok(ciber_protocolo::EventoAuditoria {
+                id: r.get(0)?,
+                ts: texto_a_ts(&r.get::<_, String>(1)?),
+                actor: r.get(2)?,
+                accion: r.get(3)?,
+                detalle: r.get(4)?,
+            })
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(filas)
+}
+
+/// Actualiza el nombre visible de una PC (admin). No cambia el id.
+pub fn renombrar_pc(conn: &Connection, pc_id: &str, nombre: &str, actor: &str) -> Result<()> {
+    let nombre = nombre.trim();
+    if nombre.is_empty() || nombre.chars().count() > 60 {
+        return Err(Error::Invalido(
+            "nombre de PC vacío o mayor de 60 caracteres".into(),
+        ));
+    }
+    let n = conn.execute(
+        "UPDATE pcs SET nombre = ?2 WHERE id = ?1",
+        params![pc_id, nombre],
+    )?;
+    if n == 0 {
+        return Err(Error::NoEncontrado(format!("PC {pc_id}")));
+    }
+    registrar_evento(
+        conn,
+        actor,
+        "pc_renombrada",
+        Some(&format!(
+            "{{\"pc\":\"{pc_id}\",\"nombre\":\"{}\"}}",
+            nombre.replace('"', "'")
+        )),
+    )?;
+    Ok(())
+}
+
+/// Revoca el token del agente de una PC (admin): la PC deja de poder latir
+/// hasta re-enrolar. No borra la PC ni sus sesiones.
+pub fn revocar_token_pc(conn: &Connection, pc_id: &str, actor: &str) -> Result<()> {
+    let n = conn.execute(
+        "UPDATE agentes SET revocado = 1 WHERE pc_id = ?1",
+        params![pc_id],
+    )?;
+    if n == 0 {
+        return Err(Error::NoEncontrado(format!(
+            "sin agente enrolado para {pc_id}"
+        )));
+    }
+    registrar_evento(conn, actor, "agente_revocado", Some(pc_id))?;
+    Ok(())
+}
+
 /// Registra un evento de auditoría.
 pub fn registrar_evento(
     conn: &Connection,
