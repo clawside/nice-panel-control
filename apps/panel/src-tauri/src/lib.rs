@@ -6,7 +6,7 @@
 //! función REAL de cálculo de `ciber-tarifa` para que la UI y las pruebas
 //! compartan la misma fórmula.
 
-use ciber_tarifa::{calcular, calcular_segundos, formatear_bs, Tarifa, Consumo};
+use ciber_tarifa::{calcular, calcular_segundos, formatear_bs, Consumo, Tarifa};
 
 /// Devuelve el consumo calculado con la tarifa real para unos minutos dados.
 /// En la fase 2 el servidor será quien llame a `calcular`; aquí solo sirve
@@ -49,7 +49,13 @@ fn qa_splash_ms() -> u32 {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![tarifa_demo, tarifa_demo_segundos, tarifa_actual, formato_bs, qa_splash_ms])
+        .invoke_handler(tauri::generate_handler![
+            tarifa_demo,
+            tarifa_demo_segundos,
+            tarifa_actual,
+            formato_bs,
+            qa_splash_ms
+        ])
         .run(tauri::generate_context!())
         .expect("error al ejecutar Nice Panel Control");
 }
