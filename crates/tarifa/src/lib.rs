@@ -41,10 +41,37 @@ impl Default for Tarifa {
     }
 }
 
+/// Límites sanos para una tarifa (validados en servidor y configuración).
+pub const MAX_MINUTOS_BLOQUE: u32 = 24 * 60;
+pub const MAX_TOLERANCIA_MIN: u32 = 24 * 60;
+pub const MAX_PRECIO_VES: u32 = 10_000_000;
+pub const MAX_MINIMO_VES: u32 = 10_000_000;
+
 impl Tarifa {
     /// Ventana facturable de un bloque: bloque + tolerancia.
     pub fn minutos_por_bloque_facturado(&self) -> u32 {
         self.minutos_bloque.saturating_add(self.tolerancia_min)
+    }
+
+    /// Valida los parámetros de la tarifa. `minutos_bloque == 0` se rechaza
+    /// (comportamiento indefinido: no habría bloque al que facturar).
+    pub fn validar(&self) -> Result<(), &'static str> {
+        if self.minutos_bloque == 0 {
+            return Err("minutos_bloque debe ser mayor que 0");
+        }
+        if self.minutos_bloque > MAX_MINUTOS_BLOQUE {
+            return Err("minutos_bloque excede el máximo razonable");
+        }
+        if self.tolerancia_min > MAX_TOLERANCIA_MIN {
+            return Err("tolerancia_min excede el máximo razonable");
+        }
+        if self.precio_bloque_ves == 0 || self.precio_bloque_ves > MAX_PRECIO_VES {
+            return Err("precio_bloque_ves fuera de rango");
+        }
+        if self.minimo_ves > MAX_MINIMO_VES {
+            return Err("minimo_ves fuera de rango");
+        }
+        Ok(())
     }
 }
 
@@ -70,34 +97,43 @@ pub struct Consumo {
 /// sesión está activa.
 pub fn calcular(tarifa: &Tarifa, sesion_activa: bool, minutos: u32) -> Consumo {
     if !sesion_activa {
-        return Consumo { minutos, bloques: 0, importe_ves: 0 };
+        return Consumo {
+            minutos,
+            bloques: 0,
+            importe_ves: 0,
+        };
     }
 
     // Regla de negocio: cada bloque cuesta `precio_bloque_ves` y cubre
     // `minutos_bloque`; además, cada bloque acumula `tolerancia_min` de
     // gracia. Es decir, el bloque N cubre hasta N*minutos_bloque + tolerancia
     // (N=1 → 20, N=2 → 35, N=3 → 50, N=4 → 65 con 15/5).
-    let mut bloques = 1u32;
-    if minutos > 0 {
-        // buscar el menor N con minutos <= N*bloque + tolerancia
-        let mut n = 1u32;
-        loop {
-            let limite = n.saturating_mul(tarifa.minutos_bloque).saturating_add(tarifa.tolerancia_min);
-            if minutos <= limite {
-                bloques = n;
-                break;
-            }
-            n = n.saturating_add(1);
-            if n == u32::MAX {
-                bloques = u32::MAX;
-                break;
-            }
+    // El bloque N cubre hasta N*bloque + tolerancia. Menor N con
+    // `minutos <= N*bloque + tolerancia` ⇔ `N = ceil((minutos - tolerancia)/bloque)`
+    // con N >= 1. Fórmula O(1), sin bucle, con aritmética segura.
+    let bloques = if minutos == 0 {
+        1
+    } else {
+        let base = tarifa.minutos_bloque; // validada > 0 por `Tarifa::validar`
+        let tol = tarifa.tolerancia_min;
+        if minutos <= tol {
+            1
+        } else {
+            let restante = (minutos - tol) as u64;
+            let b = (base.max(1)) as u64;
+            let n = restante.div_ceil(b); // 1..=u32::MAX
+            n.clamp(1, u32::MAX as u64) as u32
         }
-    }
-    bloques = bloques.max(1);
+    };
 
-    let importe_ves = bloques.saturating_mul(tarifa.precio_bloque_ves).max(tarifa.minimo_ves);
-    Consumo { minutos, bloques, importe_ves }
+    let importe_ves = bloques
+        .saturating_mul(tarifa.precio_bloque_ves)
+        .max(tarifa.minimo_ves);
+    Consumo {
+        minutos,
+        bloques,
+        importe_ves,
+    }
 }
 
 /// Atajo: importe en VES de una sesión.
@@ -116,34 +152,42 @@ pub fn importe_ves(tarifa: &Tarifa, sesion_activa: bool, minutos: u32) -> u32 {
 /// segundos / 60 (truncado) y **no** se usa para cobrar.
 pub fn calcular_segundos(tarifa: &Tarifa, sesion_activa: bool, segundos: u64) -> Consumo {
     if !sesion_activa {
-        return Consumo { minutos: 0, bloques: 0, importe_ves: 0 };
+        return Consumo {
+            minutos: 0,
+            bloques: 0,
+            importe_ves: 0,
+        };
     }
     let minutos = (segundos / 60).min(u32::MAX as u64) as u32;
     if segundos == 0 {
         // Sesión recién iniciada: mínimo 1 bloque (250 VES con la tarifa base).
         let importe = tarifa.minimo_ves.max(tarifa.precio_bloque_ves);
-        return Consumo { minutos: 0, bloques: 1, importe_ves: importe };
+        return Consumo {
+            minutos: 0,
+            bloques: 1,
+            importe_ves: importe,
+        };
     }
-    let segundos_bloque = (tarifa.minutos_bloque as u64).saturating_mul(60);
-    let segundos_tol = (tarifa.tolerancia_min as u64).saturating_mul(60);
-    let mut n: u64 = 1;
-    loop {
-        let limite = n
-            .saturating_mul(segundos_bloque)
-            .saturating_add(segundos_tol);
-        if segundos <= limite {
-            break;
-        }
-        if n == u32::MAX as u64 {
-            break;
-        }
-        n += 1;
-    }
-    let bloques = n.min(u32::MAX as u64) as u32;
+    // Menor N con `segundos <= (N*bloque + tolerancia)*60` ⇔
+    // `N = ceil((segundos - tolerancia*60)/(bloque*60))` con N >= 1.
+    // O(1), sin bucle, aritmética en u64 con saturación en u32::MAX.
+    let seg_bloque = (tarifa.minutos_bloque.max(1) as u64).saturating_mul(60);
+    let seg_tol = (tarifa.tolerancia_min as u64).saturating_mul(60);
+    let bloques: u32 = if segundos <= seg_tol {
+        1
+    } else {
+        let restante = segundos - seg_tol;
+        let n = restante.div_ceil(seg_bloque); // u64
+        n.clamp(1, u32::MAX as u64) as u32
+    };
     let importe = bloques
         .saturating_mul(tarifa.precio_bloque_ves)
         .max(tarifa.minimo_ves);
-    Consumo { minutos, bloques, importe_ves: importe }
+    Consumo {
+        minutos,
+        bloques,
+        importe_ves: importe,
+    }
 }
 
 /// Atajo en segundos: importe en VES de una sesión.
@@ -159,7 +203,7 @@ pub fn formatear_bs(importe_ves: u32) -> String {
     let mut out = String::with_capacity(s.len() + s.len() / 3);
     let bytes = s.as_bytes();
     for (i, b) in bytes.iter().enumerate() {
-        if i > 0 && (bytes.len() - i) % 3 == 0 {
+        if i > 0 && (bytes.len() - i).is_multiple_of(3) {
             out.push('.');
         }
         out.push(*b as char);
@@ -317,6 +361,95 @@ mod tests {
         assert!(r.bloques >= 1);
     }
 
+    // --- Límites exactos al segundo pedidos para la fase 2 ---------------
+    // 19:59 / 20:00 = bloque 1; 20:01 = bloque 2; 35:00 = bloque 2; 35:01 =
+    // bloque 3; 65:00 = bloque 4; 65:01 = bloque 5.
+
+    #[test]
+    fn segundos_19_59_y_20_00() {
+        assert_eq!(importe_segundos(&t(), true, 19 * 60 + 59), 250);
+        assert_eq!(importe_segundos(&t(), true, 20 * 60), 250);
+        assert_eq!(calcular_segundos(&t(), true, 19 * 60 + 59).bloques, 1);
+        assert_eq!(calcular_segundos(&t(), true, 20 * 60).bloques, 1);
+    }
+
+    #[test]
+    fn segundos_20_01_es_bloque_2() {
+        assert_eq!(importe_segundos(&t(), true, 20 * 60 + 1), 500);
+        assert_eq!(calcular_segundos(&t(), true, 20 * 60 + 1).bloques, 2);
+    }
+
+    #[test]
+    fn segundos_35_00_y_35_01() {
+        assert_eq!(importe_segundos(&t(), true, 35 * 60), 500);
+        assert_eq!(calcular_segundos(&t(), true, 35 * 60).bloques, 2);
+        assert_eq!(importe_segundos(&t(), true, 35 * 60 + 1), 750);
+        assert_eq!(calcular_segundos(&t(), true, 35 * 60 + 1).bloques, 3);
+    }
+
+    #[test]
+    fn segundos_65_00_y_65_01() {
+        assert_eq!(importe_segundos(&t(), true, 65 * 60), 1000);
+        assert_eq!(calcular_segundos(&t(), true, 65 * 60).bloques, 4);
+        assert_eq!(importe_segundos(&t(), true, 65 * 60 + 1), 1250);
+        assert_eq!(calcular_segundos(&t(), true, 65 * 60 + 1).bloques, 5);
+    }
+
+    #[test]
+    fn segundos_cero_inactiva_y_cerca_de_cero() {
+        assert_eq!(importe_segundos(&t(), false, 0), 0);
+        assert_eq!(importe_segundos(&t(), false, 1), 0);
+        assert_eq!(importe_segundos(&t(), false, 86_400), 0);
+        // Sesión activa con 1 segundo: ya paga el mínimo de 1 bloque.
+        assert_eq!(importe_segundos(&t(), true, 1), 250);
+        assert_eq!(calcular_segundos(&t(), true, 1).bloques, 1);
+    }
+
+    #[test]
+    fn formula_o1_equivale_a_barrido_de_bloques() {
+        // La fórmula O(1) debe coincidir con el barrido para todo s razonable.
+        let tr = t();
+        let seg_bloque = 15u64 * 60;
+        let seg_tol = 5u64 * 60;
+        for s in (0..=(3 * 3600)).step_by(7) {
+            let c = calcular_segundos(&tr, true, s);
+            let esperado = if s <= seg_tol {
+                1u32
+            } else {
+                (s - seg_tol).div_ceil(seg_bloque) as u32
+            };
+            assert_eq!(c.bloques, esperado, "s={s}");
+        }
+    }
+
+    #[test]
+    fn validar_rechaza_valores_invalidos() {
+        assert!(t().validar().is_ok());
+        let mut tr = t();
+        tr.minutos_bloque = 0;
+        assert!(tr.validar().is_err());
+        let mut tr = t();
+        tr.precio_bloque_ves = 0;
+        assert!(tr.validar().is_err());
+        let mut tr = t();
+        tr.tolerancia_min = MAX_TOLERANCIA_MIN + 1;
+        assert!(tr.validar().is_err());
+        let mut tr = t();
+        tr.minimo_ves = MAX_MINIMO_VES + 1;
+        assert!(tr.validar().is_err());
+    }
+
+    #[test]
+    fn minutos_y_segundos_coinciden_si_se_convierten() {
+        for m in 0..=120u32 {
+            assert_eq!(
+                importe_ves(&t(), true, m),
+                importe_segundos(&t(), true, m as u64 * 60),
+                "m={m}"
+            );
+        }
+    }
+
     #[test]
     fn segundos_coincide_con_minutos_en_limites() {
         // En cada minuto exacto, calcular_segundos = calcular(minutos) y el
@@ -329,7 +462,11 @@ mod tests {
         ] {
             let seg = (min as u64) * 60;
             assert_eq!(importe_segundos(&t(), true, seg), imp_antes, "min={min}");
-            assert_eq!(importe_segundos(&t(), true, seg + 1), imp_despues, "min={min}+1s");
+            assert_eq!(
+                importe_segundos(&t(), true, seg + 1),
+                imp_despues,
+                "min={min}+1s"
+            );
             assert_eq!(importe_ves(&t(), true, min), imp_antes);
         }
     }
