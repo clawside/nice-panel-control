@@ -157,6 +157,10 @@ fn main() {
         }
     });
 
+    // rustls en este crate no tiene un único proveedor por defecto: fijar ring.
+    #[allow(deprecated)] // proveedor estándar; el aviso de PQ es informativo
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
     rt.block_on(async move {
         if opts.dev_insecure {
             eprintln!(

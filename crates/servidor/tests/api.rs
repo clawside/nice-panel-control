@@ -534,3 +534,92 @@ async fn acreditacion_ignora_pc_sin_latido() {
         0
     );
 }
+
+#[tokio::test]
+async fn enrolar_agente() {
+    let state = estado_memoria(true);
+    let app = router(state.clone());
+    {
+        let conn = state.db.lock().unwrap();
+        db::asegurar_pc(&conn, "PC-02", "PC-02").unwrap();
+        auth::crear_usuario(&conn, "admin", "clave-fuerte-1", "admin").unwrap();
+    }
+    let (_, v) = enviar(
+        &app,
+        "POST",
+        "/api/v1/auth/login",
+        None,
+        Some(serde_json::json!({"usuario":"admin","password":"clave-fuerte-1"})),
+    )
+    .await;
+    let token = v["token"].as_str().unwrap().to_string();
+
+    // Admin enrola PC-02: recibe un token nuevo.
+    let (st, v) = enviar(
+        &app,
+        "POST",
+        "/api/v1/agente/enrolar",
+        Some(&token),
+        Some(serde_json::json!({"pc_id":"PC-02"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let tok_agente = v["token"].as_str().unwrap().to_string();
+    assert!(!tok_agente.is_empty());
+    assert_ne!(tok_agente, token);
+
+    // El token de agente sirve para heartbeat de su PC y no como admin.
+    let hb = serde_json::to_value(HeartbeatAgente {
+        pc_id: "PC-02".into(),
+        version: "0.1".into(),
+        sesion_local: None,
+    })
+    .unwrap();
+    let (st, _) = enviar(
+        &app,
+        "POST",
+        "/api/v1/agente/heartbeat",
+        Some(&tok_agente),
+        Some(hb),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = enviar(&app, "GET", "/api/v1/estado", Some(&tok_agente), None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    // Re-enrolar invalida el token anterior.
+    let (st, v) = enviar(
+        &app,
+        "POST",
+        "/api/v1/agente/enrolar",
+        Some(&token),
+        Some(serde_json::json!({"pc_id":"PC-02"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let tok2 = v["token"].as_str().unwrap().to_string();
+    assert_ne!(tok2, tok_agente);
+    let hb2 = serde_json::to_value(HeartbeatAgente {
+        pc_id: "PC-02".into(),
+        version: "0.1".into(),
+        sesion_local: None,
+    })
+    .unwrap();
+    let (st, _) = enviar(
+        &app,
+        "POST",
+        "/api/v1/agente/heartbeat",
+        Some(&tok_agente),
+        Some(hb2.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let (st, _) = enviar(
+        &app,
+        "POST",
+        "/api/v1/agente/heartbeat",
+        Some(&tok2),
+        Some(hb2),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+}

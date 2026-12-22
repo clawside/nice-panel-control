@@ -403,7 +403,35 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/v1/historial", get(historial))
         .route("/api/v1/tarifa", get(get_tarifa).post(cambiar_tarifa))
         .route("/api/v1/agente/heartbeat", post(heartbeat))
+        .route("/api/v1/agente/enrolar", post(enrolar_agente))
         .with_state(state)
+}
+
+#[derive(Deserialize)]
+struct EnrolarReq {
+    pc_id: String,
+}
+
+/// Enrola (o re-enrola) un agente para una PC: devuelve el token en claro
+/// UNA vez. Solo admin. El operador lo pega en `agente.json` de esa PC.
+async fn enrolar_agente(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Json(req): Json<EnrolarReq>,
+) -> Response {
+    let (_usuario, _) = match exigir_admin_role(&state, &headers) {
+        Ok(x) => x,
+        Err(e) => return respuesta_error(e),
+    };
+    let pc = sanitizar(req.pc_id.trim(), 64);
+    let conn = match state.db.lock() {
+        Ok(c) => c,
+        Err(_) => return respuesta_error(Error::Base("mutex".into())),
+    };
+    match auth::registrar_agente(&conn, &pc) {
+        Ok(token) => Json(serde_json::json!({"pc_id": pc, "token": token})).into_response(),
+        Err(e) => respuesta_error(e),
+    }
 }
 
 /// Crea un estado de servidor con conexión a memoria (tests).

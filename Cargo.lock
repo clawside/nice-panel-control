@@ -529,6 +529,15 @@ dependencies = [
 [[package]]
 name = "ciber-agente"
 version = "0.1.0"
+dependencies = [
+ "ciber-protocolo",
+ "reqwest 0.12.28",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+]
 
 [[package]]
 name = "ciber-protocolo"
@@ -555,6 +564,7 @@ dependencies = [
  "rcgen",
  "reqwest 0.12.28",
  "rusqlite",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
