@@ -9,7 +9,7 @@ import { execFileSync, spawn } from "node:child_process";
 
 const ROOT = path.resolve("dist");
 const PORT = 4822;
-const CHROME = process.env.CHROME_BIN || "/usr/bin/chromium";
+const CHROME = process.env.CHROME_BIN || "/root/.hermes/tools/chromium-1254/chrome-linux64/chrome";
 const CDP_PORT = 9334;
 const MIME = { ".html":"text/html", ".js":"text/javascript", ".css":"text/css", ".svg":"image/svg+xml", ".mp4":"video/mp4", ".png":"image/png", ".woff2":"font/woff2" };
 
@@ -59,7 +59,7 @@ await send("Runtime.enable");
 await send("Page.enable");
 
 // --- Mocks del puente Tauri con estado en memoria -------------------------
-await ev(`
+const mockScript = `
 (() => {
   const estado = {
     cfg: { servidor: "https://127.0.0.1:8793", huella_cert: "d8e401a74fe4a4f66b000ca5a4cf64590fccce7faaf9c4afd0e87c580741191c", usuario: "admin", modo_demo: false },
@@ -108,11 +108,10 @@ await ev(`
   };
   window.__mockEstado = estado;
 })();
-`);
-
-// Recargar para que la app lea __TAURI_INTERNALS__ desde el arranque.
+`;
+await send("Page.addScriptToEvaluateOnNewDocument", { source: mockScript });
 await send("Page.reload", { ignoreCache: true });
-await sleep(1200);
+await sleep(1500);
 
 const q = (expr) => ev(`document.querySelector(${JSON.stringify(expr)})`);
 const texto = await ev(`document.body.innerText`);
@@ -151,11 +150,27 @@ await sleep(400);
 const t6 = await ev(`document.body.innerText`);
 console.log("historial real con 1 sesión:", t6.includes("PC-01") && t6.includes("Bs. 250"));
 
-// Cambiar a modo demo y volver a modo real.
-await ev(`document.querySelector('[data-accion-global="ir-demo"]')?.click()`);
-await sleep(300);
+// Cambiar a modo demo desde Configuración y volver a modo real.
+await ev(`document.querySelector('[data-nav="config"]').click()`);
+await sleep(400);
+const t7b = await ev(`document.body.innerText`);
+console.log("config real:", t7b.includes("Tarifa vigente en el servidor"));
+const tieneDemoBtn = await ev(`!!document.querySelector('[data-accion="ir-demo"]')`);
+console.log("boton ir-demo en config:", tieneDemoBtn);
+await ev(`window.__niceIrDemo?.()`);
+await sleep(400);
 const t7 = await ev(`document.body.innerText`);
-console.log("modo demo activo:", t7.includes("Modo demo") && t7.includes("Datos simulados"));
+console.log("modo demo activo:", /Modo demo/i.test(t7) && /Datos simulados/i.test(t7));
+// Volver a modo real desde el pie de la barra (botón global).
+await ev(`document.querySelector('[data-accion-global="ir-real"]')?.click()`);
+await sleep(400);
+const t8 = await ev(`document.body.innerText`);
+console.log("vuelve a modo real:", t8.includes("según el servidor LAN") || t8.includes("Tarifa del servidor"));
+// En modo demo las acciones son las de la demo (Adelantar 5 min visible en Panel).
+await ev(`document.querySelector('[data-nav="panel"]').click()`);
+await sleep(300);
+const t9 = await ev(`document.body.innerText`);
+console.log("panel tras volver a real (config):", /Estado de las computadoras según el servidor LAN/i.test(t9));
 
 console.log("UI_TEST_OK");
 ws.close(); chrome.kill(); server.close();

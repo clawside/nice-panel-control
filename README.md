@@ -1,126 +1,123 @@
 # Nice Panel Control
 
-Sistema de control para cibercafé de **Nice Photo Store**. Fase 1: prototipo
-visual ejecutable del panel administrativo (Tauri 2 + TypeScript) con **datos
-simulados** y la función de tarifa en Rust con pruebas.
+Sistema de control de sesiones para las computadoras de **Nice Photo Store**
+(4 PC clientes Windows 10 + 2 PC administrativas, una LAN, sin internet).
+Saint cobra/factura **fuera** del sistema: aquí solo se controlan sesiones y se
+muestra el importe a cobrar.
 
-> Marca provisional: el logo (esfera blanca con bandas naranja y azul) vive en
-> `apps/panel/src/assets/marca-provisional.svg` y se sustituirá por el logo
-> oficial. Ver `DOCS/informe-marca.md`.
+> Marca provisional: logo SVG de esfera blanca con bandas naranja y azul en
+> `apps/panel/src/assets/marca-provisional.svg` (sustituible por el oficial).
+> Ver `DOCS/informe-marca.md`.
+
+## Arquitectura (3 componentes)
+
+| Componente | Crate / app | Dónde corre |
+|---|---|---|
+| `ciber-servidor` | `crates/servidor` | PC administrativa **principal** (SQLite + API TLS) |
+| `nice-panel-control` | `apps/panel` (Tauri 2 + TS) | Principal **y** secundaria (cliente del servidor) |
+| `ciber-agente` | `crates/agente` | Cada PC cliente (heartbeat ligero, sin WebView) |
+
+Común: `crates/protocolo` (DTOs v1) y `crates/tarifa` (regla de cobro en Rust).
+Todo funciona en LAN sin internet: el servidor usa TLS con certificado
+autofirmado y panel/agente **fijan la huella SHA-256** (opción A). El panel
+tiene **modo demo** separado y etiquetado; el modo real es el por defecto.
 
 ## Regla de tarifa
 
-- 250 VES por cada bloque de 15 minutos.
-- 5 minutos de tolerancia por bloque: el bloque N cubre hasta
-  `N*15 + 5` minutos → **20, 35, 50, 65, 80…**
-- Ejemplos: 15, 16, 20 → 250 | 21, 26, 30, 35 → 500 | 36, 50 → 750 | 60, 65 → 1.000.
-- Sesión iniciada: mínimo 250 VES. Sin sesión: 0 VES.
-- Importes en enteros (u32), nunca floats.
-- Tarifa, tolerancia y mínimo son configurables.
+- 250 VES por bloque de 15 min; tolerancia 5 min → el bloque N cubre hasta
+  `N*15+5` (20, 35, 50, 65…). 20:00 → 250; 20:01 → 500; 35:00 → 500;
+  35:01 → 750; 65:00 → 1.000; 65:01 → 1.250.
+- Sesión activa: mínimo 250; sin sesión: 0. Enteros (u32), nunca floats.
+- El servidor es la autoridad: congela la tarifa al iniciar la sesión y
+  calcula con `crates/tarifa`.
 
-La fórmula vive en **`crates/tarifa`** (`ciber-tarifa`), sin dependencias del
-sistema. El panel de demo la consume vía el comando Rust `tarifa_demo` cuando
-corre dentro de Tauri, y usa un espejo TS idéntico si se abre en navegador.
+## Estado de las fases
 
-## Comandos — Linux (Fedora, equipo de desarrollo)
+| Fase | Contenido | Estado |
+|---|---|---|
+| 1 | Marca, splash, tarifa Rust, prototipo visual | Completa |
+| 2 | Protocolo, SQLite (WAL/FK/migraciones), auth Argon2, API Axum TLS+huella, sesiones idempotentes, reloj monotónico, barrido | Completa |
+| 3 | Agente Rust: heartbeat, backoff, enrolamiento, pinning TLS | Completa |
+| 4 | Panel conectado: cliente TLS en Rust, modo real/demo separado, UI real, historial, tarifa, respaldo | Completa |
+| 5 | Instaladores/scripts Windows, workflow corregido, documentación | Este bloque |
 
-Dependencias del sistema (una vez; requiere sudo):
+**PENDIENTE (sin Windows 10 real):** ver `DOCS/INSTALACION-WINDOWS.md` §9 y
+`DOCS/PRUEBAS.md`. No se declara probado nada de Windows 10.
+
+## Comandos — Linux (Fedora, desarrollo)
 
 ```bash
 sudo dnf install -y webkit2gtk4.1-devel gtk3-devel libsoup3-devel \
   javascriptcoregtk4.1-devel librsvg2-devel libappindicator-gtk3-devel patchelf
+
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all --check
+
+cd apps/panel && npm ci && npm run build && npx tsc --noEmit
+
+# Servidor + agente (prueba local)
+cargo build -p ciber-servidor -p ciber-agente
+NICEPANEL_ADMIN_PASSWORD=clave-fuerte-1 ./target/debug/ciber-servidor \
+  --db /tmp/np.db --listen 127.0.0.1:8790 --dev-insecure
+bash scripts/smoke-servidor.sh
+
+# App Tauri
+npx tauri build --no-bundle
 ```
 
-Pruebas de tarifa (Rust):
+Prueba headless de la UI: `node apps/panel/test_ui.mjs` (usa Chromium del
+sistema vía CDP; ver el script).
 
-```bash
-cargo test -p ciber-tarifa
-```
+## Comandos — Windows 10 x64 (destino)
 
-Prototipo del panel (modo desarrollo):
-
-```bash
-cd apps/panel
-npm install
-npm run tauri dev
-```
-
-Compilar el panel (Linux, binario):
-
-```bash
-cd apps/panel
-npm run tauri build -- --no-bundle
-```
-
-### Si `npx tauri` dice `No such file or directory`
-
-El CLI de npm es un enlace al entorno de Node; si tu shell no tiene el nodo
-del PATH original, ejecútalo por ruta absoluta:
-
-```bash
-/tu/ruta/a/node /tu/ruta/a/npm-cli.js exec -- tauri build
-```
-
-## Comandos — Windows (destino final, x64)
-
-Requisitos: Rust stable MSVC (`rustup`), Node 22 LTS, y **WebView2** (el
-instalador NSIS lleva el instalador offline de WebView2 embebido con `webviewInstallMode: offlineInstaller`; si WebView2 ya está instalado, Windows lo reutiliza).
-
-En PowerShell, desde la raíz del repo:
+Instala Rust MSVC + Node 22 LTS + Visual Studio Build Tools C++. En PowerShell:
 
 ```powershell
-cargo test -p ciber-tarifa
-
-cd apps/panel
+cargo test --workspace
+cd apps\panel
 npm ci
 npm run build
 npx tauri build --target x86_64-pc-windows-msvc --bundles nsis
+cd ..\..
+cargo build --release --target x86_64-pc-windows-msvc -p ciber-servidor -p ciber-agente
 ```
 
-Salidas esperadas:
-- Instalador: `apps/panel/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/Cyber Control_0.1.0_x64-setup.exe`
-- App: `apps/panel/src-tauri/target/x86_64-pc-windows-msvc/release/cyber-control-panel.exe`
+Salidas (el `target/` del workspace está en la **raíz**):
 
-En la fase 2 se añaden `ciber-servidor.exe` y `ciber-agente.exe` (crates
-`servidor` y `agente`, hoy solo esqueletos). El flujo también está en
-`.github/workflows/windows.yml` para compilar en CI Windows.
+- `target\x86_64-pc-windows-msvc\release\bundle\nsis\Nice Panel Control_0.1.0_x64-setup.exe`
+- `target\x86_64-pc-windows-msvc\release\nice-panel-control.exe`
+- `target\x86_64-pc-windows-msvc\release\ciber-servidor.exe`
+- `target\x86_64-pc-windows-msvc\release\ciber-agente.exe`
 
-**Nota honesta:** este prototipo se compiló y probó en Linux (Fedora). El
-artefacto Windows no se ha compilado ni ejecutado en una máquina Windows en
-esta fase.
-
-## Qué es y qué NO es (fase 1)
-
-Sí:
-- Cuadrícula PC-01…PC-04 con estado, temporizador, monto y acciones de demo.
-- Navegación Panel / Historial / Configuración.
-- Temporizadores independientes por PC, tarifa y tolerancia editables.
-- Confirmación antes de finalizar; historial en memoria/localStorage de demo.
-
-No (todavía):
-- Servidor LAN, SQLite, agentes de clientes, conexión real, cobros reales.
-- Integración con Saint, caja o facturación: solo se muestra el monto a cobrar.
-
-## Marca y pantalla de carga
-
-- Identidad: blanco, naranja y azul; barra lateral blanca; splash ligero con
-  SVG animado por CSS y estados reales (Iniciando → Conectando → Listo).
-- Sin video ni recursos externos; funciona sin internet.
-- Detalle y capturas: `DOCS/informe-marca.md`.
+El mismo flujo está en `.github/workflows/windows.yml` y en
+`DOCS/INSTALACION-WINDOWS.md`.
 
 ## Estructura
 
-Ver [`DOCS/estructura.md`](DOCS/estructura.md), las pruebas manuales en
-[`DOCS/pruebas-manuales.md`](DOCS/pruebas-manuales.md) y las capturas de
-referencia a 1366×768 y 1920×1080 en `DOCS/`.
+```
+cyber-control/
+├── Cargo.toml/Cargo.lock      workspace (target/ en la raíz)
+├── crates/tarifa/             ciber-tarifa (regla de cobro, 35 tests)
+├── crates/protocolo/          ciber-protocolo (DTOs API v1)
+├── crates/servidor/           ciber-servidor (Axum + SQLite + TLS)
+├── crates/agente/             ciber-agente (heartbeat + TLS pinning)
+├── apps/panel/                Tauri 2 + TypeScript (modo real y demo)
+├── scripts/windows/           instalar-servidor.ps1, instalar-agente.ps1
+├── scripts/smoke-servidor.sh  prueba local del binario
+├── .github/workflows/windows.yml
+└── DOCS/                      INSTALACION-WINDOWS, PRUEBAS, capturas, informes
+```
 
-## Estado verificado (fase 1)
+## Pruebas (último run en Fedora)
 
-- `cargo test -p ciber-tarifa`: 18 pruebas en verde (limites 20/21, 35/36,
-  50/51, 65/66; tarifa, tolerancia y minimo configurables; sin sesion = 0;
-  minimo 250; saturacion; formato; JSON entero).
-- `npm run build` (tsc + vite): sin errores.
-- `tauri build --no-bundle` (Linux/Fedora): binario release compilado y
-  ejecutado en el escritorio; capturas a 1366x768 y ~1920x1080 revisadas.
-- Pendiente y NO verificado: instalador NSIS `.exe` en Windows (fase de
-  empaquetado Windows, ver `.github/workflows/windows.yml`).
+- `cargo test --workspace`: tarifa 35, protocolo 3, servidor 36 (21 unit +
+  15 integración), agente 6, panel 2.
+- `clippy -D warnings` y `fmt --check`: limpios.
+- `npx tsc --noEmit`, `npm run build`: OK.
+- UI headless (`test_ui.mjs`): `UI_TEST_OK` (flujo real completo + demo).
+- Smoke del binario: `SMOKE_OK`; agente TLS con huella: `EnLinea`; huella
+  incorrecta: rechazada.
+- **No verificado:** instalación, red LAN real y uso en Windows 10.
+
+Ver `DOCS/PRUEBAS.md` y `DOCS/INSTALACION-WINDOWS.md`.

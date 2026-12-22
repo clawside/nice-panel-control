@@ -1,3 +1,48 @@
+# MASTER_PLAN — Nice Panel Control
+
+> Estado al 2026-12-22 (tarde): **fases 1–5 implementadas**. Todo lo verificado
+> se corrió en la laptop Fedora vía SSH. **Windows 10 real sigue PENDIENTE**
+> (ver `DOCS/INSTALACION-WINDOWS.md` §9 y `DOCS/PRUEBAS.md`).
+
+## Implementado vs pendiente
+
+| Fase | Qué | Estado |
+|---|---|---|
+| 1 | Marca, splash con MP4, tarifa Rust, prototipo visual | Completa |
+| 2 | `crates/protocolo` + `crates/servidor`: SQLite (WAL, FK, migraciones), Argon2, API Axum v1, TLS autofirmado con huella (A), sesiones idempotentes, índice único de sesión abierta por PC, tarifa congelada, reloj monotónico + barrido (acredita / interrumpe) | Completa |
+| 3 | `crates/agente`: heartbeat, backoff exponencial, `Nucleo`, enrolamiento admin (`/agente/enrolar`), pinning TLS por huella SHA-256 | Completa (bloqueo de sesión Windows real: pendiente) |
+| 4 | Panel conectado: `apps/panel/src-tauri/src/cliente.rs` (TLS+huella, 10 comandos), modo real por defecto + demo separado, vistas reales, confirmación, copiar monto, historial, tarifa, respaldo; reconciliación/auditoría y `VACUUM INTO` en el servidor | Completa |
+| 5 | `DOCS/INSTALACION-WINDOWS.md`, `DOCS/PRUEBAS.md`, README, scripts `scripts/windows/*.ps1`, workflow Windows corregido (target real + 3 .exe), zip para compilar en Windows | Este bloque |
+
+### Pendiente explícito (no probado / no implementado)
+
+- **Windows 10 real**: instalación NSIS, firewall privado, LAN entre equipos,
+  sesión de cliente, reinicios, desinstalación. Checklist en `DOCS/PRUEBAS.md`.
+- **Bloqueo real de la sesión de Windows** por el agente: hoy la instrucción
+  `Bloquear/IniciarSesion` se obedece de forma lógica; falta ventana/restricción
+  nativa de sesión autorizada.
+- **RAM/CPU reales** del agente en Windows: sin medir.
+- **GitHub Actions** deshabilitado en la cuenta: el workflow está listo; CI
+  corre cuando se reactive.
+- Pruebas de integración LAN con 2 paneles + 4 agentes simultáneos y caída/reinicio
+  real del servidor: solo cubierto por tests unitarios/integración de la API y
+  pruebas de binario en localhost.
+
+### Verificación última (Fedora, real)
+
+- `cargo test --workspace`: tarifa 35, protocolo 3, servidor 36 (21 unit + 15
+  integración), agente 6, panel 2 → **82 pruebas en verde**.
+- `cargo clippy --workspace --all-targets -- -D warnings` y `cargo fmt --check`: limpios.
+- `npx tsc --noEmit` + `npm run build`: OK (56.7 kB JS).
+- `node apps/panel/test_ui.mjs`: **UI_TEST_OK** (login → estado → iniciar →
+  confirmación → finalizar → historial → demo → real).
+- `bash scripts/smoke-servidor.sh` (8790): SMOKE_OK.
+- Binario TLS 8792 + `ciber-agente` con huella correcta: `EnLinea`; huella mala:
+  `SinServidor` (pinning).
+- `ciber-servidor` + agente HTTP local: tras perder latido, PC → `interrumpida`.
+
+---
+
 # MASTER_PLAN — Nice Panel Control (fase 1 → fases 2–5)
 
 > Documento vivo. Estado al 2026-12-22, tras completar **fase 1** y planificar

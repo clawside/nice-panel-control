@@ -1,16 +1,22 @@
-name: Windows build (fase 1)
+name: Windows build (panel + servidor + agente)
 
-# Compila en Windows lo que el prototipo ya tiene: la librería de tarifa y el
-# panel Tauri (NSIS .exe con WebView2 embebido). En la fase 2 se añadirán los
-# binarios del servidor y del agente.
+# Compila en Windows (x64 MSVC) los tres componentes de Nice Panel Control:
+#   - Panel Tauri 2 (NSIS .exe, WebView2 offlineInstaller)
+#   - ciber-servidor.exe (servidor Rust + SQLite, TLS autofirmado)
+#   - ciber-agente.exe (agente Rust de las PC clientes)
+#
+# El workspace tiene como `target_directory` la RAÍZ `target/`, no
+# `apps/panel/src-tauri/target/`. Las rutas se leen de `cargo metadata`.
+
 on:
   workflow_dispatch:
   push:
     paths:
-      - "crates/tarifa/**"
+      - "crates/**"
       - "apps/panel/**"
       - ".github/workflows/windows.yml"
       - "Cargo.toml"
+      - "Cargo.lock"
 
 jobs:
   windows:
@@ -33,8 +39,17 @@ jobs:
           cache: "npm"
           cache-dependency-path: "apps/panel/package-lock.json"
 
-      - name: Pruebas de la tarifa (Rust)
-        run: cargo test -p ciber-tarifa
+      - name: Descubrir target_directory real (cargo metadata)
+        id: meta
+        shell: pwsh
+        run: |
+          $meta = cargo metadata --format-version 1 --no-deps | ConvertFrom-Json
+          $td = $meta.target_directory
+          Write-Host "target_directory = $td"
+          "target_dir=$td" >> $env:GITHUB_OUTPUT
+
+      - name: Pruebas Rust (workspace)
+        run: cargo test --workspace
 
       - name: Instalar dependencias del frontend
         working-directory: apps/panel
@@ -48,11 +63,34 @@ jobs:
         working-directory: apps/panel
         run: npx tauri build --target x86_64-pc-windows-msvc --bundles nsis
 
-      - name: Publicar el instalador y los binarios
+      - name: Compilar servidor y agente (release, x64 MSVC)
+        run: cargo build --release --target x86_64-pc-windows-msvc -p ciber-servidor -p ciber-agente
+
+      - name: Verificar artefactos
+        shell: pwsh
+        run: |
+          $td = "${{ steps.meta.outputs.target_dir }}"
+          $rel = Join-Path $td "x86_64-pc-windows-msvc\release"
+          $nsis = Join-Path $rel "bundle\nsis"
+          Write-Host "== Listando .exe =="
+          Get-ChildItem -Recurse -File $rel -Include *.exe | ForEach-Object { Write-Host $_.FullName }
+          if (-not (Get-ChildItem -Path $nsis -Filter "*.exe" -ErrorAction SilentlyContinue)) {
+            throw "No se encontró el instalador NSIS en $nsis"
+          }
+          foreach ($f in @("nice-panel-control.exe","ciber-servidor.exe","ciber-agente.exe")) {
+            if (-not (Test-Path (Join-Path $rel $f))) { throw "No se encontró $f en $rel" }
+          }
+
+      - name: Publicar artifacts (instalador + 3 binarios)
         uses: actions/upload-artifact@v4
         with:
           name: nice-panel-control-windows
           if-no-files-found: error
           path: |
-            apps/panel/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
-            apps/panel/src-tauri/target/x86_64-pc-windows-msvc/release/nice-panel-control.exe
+            ${{ steps.meta.outputs.target_dir }}/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
+            ${{ steps.meta.outputs.target_dir }}/x86_64-pc-windows-msvc/release/nice-panel-control.exe
+            ${{ steps.meta.outputs.target_dir }}/x86_64-pc-windows-msvc/release/ciber-servidor.exe
+            ${{ steps.meta.outputs.target_dir }}/x86_64-pc-windows-msvc/release/ciber-agente.exe
+
+      - name: Nota (Windows CI no es Windows 10 real)
+        run: echo "Compilación verificada en windows-latest. La instalación/uso real en Windows 10 queda PENDIENTE (ver DOCS/PRUEBAS.md)."
