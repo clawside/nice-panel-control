@@ -116,16 +116,14 @@ function Esperar-ServicioEliminado {
 
 function Invoke-Sc {
   param([string[]]$Argumentos, [switch]$PermitirFallo)
-  $linea = "sc.exe " + ($Argumentos -join " ")
-  Write-Log "  > $linea"
-  $prev = $ErrorActionPreference
-  $ErrorActionPreference = "Continue"
-  $salida = & sc.exe @Argumentos 2>&1
-  $codigo = $LASTEXITCODE
-  $ErrorActionPreference = $prev
-  if ($salida) { Write-Log ("    " + (($salida | Out-String).Trim() -replace "`r?`n", " | ")) }
+  # Start-Process pasa la línea de argumentos tal cual (con comillas internas);
+  # invocar `sc.exe @args` en PowerShell 5.1 se come las comillas del binPath.
+  $linea = ($Argumentos -join " ")
+  Write-Log ("  > sc.exe " + $linea)
+  $p = Start-Process -FilePath "sc.exe" -ArgumentList $linea -Wait -PassThru -NoNewWindow
+  $codigo = $p.ExitCode
   if ($codigo -ne 0 -and -not $PermitirFallo) {
-    throw "Falló '$linea' (código $codigo)"
+    throw "Falló 'sc.exe $linea' (código $codigo)"
   }
   return $codigo
 }
@@ -306,16 +304,17 @@ function Aplicar-AclDatos {
 function Crear-Servicio {
   $exeAgente = Join-Path $BinDir $NOMBRE_EXE_AGENTE
   $cfgPath = Join-Path $DataDir "agente.json"
-  $binPath = '"' + $exeAgente + '" --service --config "' + $cfgPath + '"'
+  # sc.exe: binPath va entre comillas y las comillas internas escapadas con \"
+  $binPath = '"' + '\"' + $exeAgente + '\" --service --config \"' + $cfgPath + '\"' + '"'
   Write-Log "Creando servicio $NOMBRE_SERVICIO..."
   $null = Invoke-Sc -Argumentos @(
     "create", $NOMBRE_SERVICIO,
     "binPath=", $binPath,
     "start=", "auto",
-    "obj=", "NT SERVICE\$NOMBRE_SERVICIO",
-    "DisplayName=", "Nice Panel Agent"
+    "obj=", ('"NT SERVICE\' + $NOMBRE_SERVICIO + '"'),
+    "DisplayName=", '"Nice Panel Agent"'
   )
-  $null = Invoke-Sc -Argumentos @("description", $NOMBRE_SERVICIO, "Servicio nativo del agente de Nice Panel Control (heartbeat TLS y pipe del puesto).") -PermitirFallo
+  $null = Invoke-Sc -Argumentos @("description", $NOMBRE_SERVICIO, '"Servicio nativo del agente de Nice Panel Control (heartbeat TLS y pipe del puesto)."') -PermitirFallo
   $null = Invoke-Sc -Argumentos @("sidtype", $NOMBRE_SERVICIO, "unrestricted") -PermitirFallo
   $null = Invoke-Sc -Argumentos @("failure", $NOMBRE_SERVICIO, "reset=", "86400", "actions=", "restart/5000/restart/15000/restart/30000") -PermitirFallo
   $null = Invoke-Sc -Argumentos @("failureflag", $NOMBRE_SERVICIO, "1") -PermitirFallo
@@ -340,6 +339,34 @@ function Iniciar-Servicio {
     $estado = (Get-Service -Name $NOMBRE_SERVICIO -ErrorAction SilentlyContinue).Status
     Write-Log "ERROR: el servicio $NOMBRE_SERVICIO no llegó a Running (estado=$estado). Revisar $DataDir\logs\agente.log"
     exit 1
+  }
+}
+
+function Aplicar-PoliticasUsuario {
+  # Politicas de Windows para cuenta estandar de uso publico (se escriben en el
+  # hive HKCU del usuario, por lo que se aplican con su sesion CERRADA).
+  # No se desactiva Ctrl+Alt+Supr, UAC, antivirus ni recuperacion.
+  param([string]$Nombre)
+  $hive = Join-Path (Join-Path "C:\Users" $Nombre) "NTUSER.DAT"
+  if (-not (Test-Path -LiteralPath $hive)) { Write-Log "  AVISO: no existe $hive; no se aplican politicas"; return }
+  if (Usuario-Conectado -Nombre $Nombre) {
+    Write-Log "  AVISO: $Nombre tiene sesion iniciada; las politicas HKCU se aplicaran cuando se ejecute la instalacion/actualizacion con la sesion cerrada"
+    return
+  }
+  $clave = "HKU\NicePanelCyberTemp"
+  $prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
+  & reg.exe load $clave $hive *> $null
+  $rc = $LASTEXITCODE
+  $ErrorActionPreference = $prev
+  if ($rc -ne 0) { Write-Log "  AVISO: no se pudo cargar el hive de $Nombre (reg load rc=$rc); politicas no aplicadas"; return }
+  try {
+    & reg.exe add "$clave\Software\Microsoft\Windows\CurrentVersion\Policies\System" /v DisableTaskMgr /t REG_DWORD /d 1 /f *> $null
+    & reg.exe add "$clave\Software\Microsoft\Windows\CurrentVersion\Policies\Explorer" /v NoWinKeys /t REG_DWORD /d 1 /f *> $null
+    & reg.exe add "$clave\Software\Microsoft\Windows\CurrentVersion\Policies\Explorer" /v NoRun /t REG_DWORD /d 1 /f *> $null
+    Write-Log "  politicas HKCU aplicadas a $Nombre (DisableTaskMgr, NoWinKeys, NoRun)"
+  } finally {
+    [gc]::Collect(); Start-Sleep -Milliseconds 300
+    & reg.exe unload $clave *> $null
   }
 }
 
@@ -423,6 +450,7 @@ function Instalar-Completo {
   Asegurar-Config -SidUsuario $sid
   Crear-Servicio
   Aplicar-AclDatos
+  Aplicar-PoliticasUsuario -Nombre $Usuario
   Iniciar-Servicio
   Registrar-TareaUI
   Iniciar-TareaUI

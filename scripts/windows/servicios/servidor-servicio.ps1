@@ -216,11 +216,12 @@ function Resolver-OrigenExe {
 }
 
 function Limpiar-Legacy {
-  & schtasks.exe /Query /TN 'NicePanel-Servidor' 2>$null | Out-Null
-  if ($LASTEXITCODE -eq 0) {
+  # Las tareas legacy pueden no existir (schtasks devuelve error): se ignora.
+  $legacy = Get-ScheduledTask -TaskName 'NicePanel-Servidor' -ErrorAction SilentlyContinue
+  if ($legacy) {
     Escribir-Log "Quitando tarea programada legacy 'NicePanel-Servidor'..."
-    & schtasks.exe /End /TN 'NicePanel-Servidor' 2>$null | Out-Null
-    & schtasks.exe /Delete /TN 'NicePanel-Servidor' /F 2>$null | Out-Null
+    try { Stop-ScheduledTask -TaskName 'NicePanel-Servidor' -ErrorAction SilentlyContinue } catch { }
+    try { Unregister-ScheduledTask -TaskName 'NicePanel-Servidor' -Confirm:$false -ErrorAction SilentlyContinue } catch { }
   }
   $procs = Get-Process -Name 'ciber-servidor' -ErrorAction SilentlyContinue
   if ($procs) {
@@ -289,7 +290,7 @@ function Configurar-Firewall {
       $reglas | Remove-NetFirewallRule -ErrorAction SilentlyContinue
     }
     New-NetFirewallRule -DisplayName $ReglaFirewall -Direction Inbound -Action Allow `
-      -Protocol TCP -LocalPort $Puerto -Profile Private -Enabled $true | Out-Null
+      -Protocol TCP -LocalPort $Puerto -Profile Private | Out-Null
     Escribir-Log "Regla de firewall '$ReglaFirewall' creada: TCP $Puerto, solo perfil Private."
   } catch {
     throw "No se pudo configurar el firewall: $($_.Exception.Message)"
@@ -395,9 +396,21 @@ function Desinstalar {
 
   if ($BorrarDatos) {
     if (Test-Path -LiteralPath $DataDir) {
-      Escribir-Log "Borrando datos de $DataDir (-BorrarDatos)..."
-      Remove-Item -LiteralPath $DataDir -Recurse -Force
-      Write-Host "Datos eliminados: $DataDir"
+      # OJO: $DataDir puede ser compartido con el agente (C:\ProgramData\NicePanel\agente).
+      # Solo se borran las rutas propias del servidor (BD/TLS/catalogo y sus logs).
+      Escribir-Log "Borrando datos del servidor en $DataDir (-BorrarDatos: data y logs del servidor)..."
+      foreach ($sub in @('data', 'logs')) {
+        $ruta = Join-Path $DataDir $sub
+        if (Test-Path -LiteralPath $ruta) {
+          if ($sub -eq 'logs') {
+            Get-ChildItem -LiteralPath $ruta -File -Filter '*servidor*' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+            Get-ChildItem -LiteralPath $ruta -File -Filter 'instalacion.log' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+          } else {
+            Remove-Item -LiteralPath $ruta -Recurse -Force
+          }
+        }
+      }
+      Write-Host "Datos del servidor eliminados de $DataDir (se conserva la carpeta del agente si existe)."
     } else {
       Write-Host "No existe $DataDir (nada que borrar)."
     }
