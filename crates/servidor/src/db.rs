@@ -182,6 +182,45 @@ const MIGRACIONES: &[&str] = &[
     );
     CREATE INDEX pagos_sesion_sesion ON pagos_sesion(sesion_id, registrado_en);
     "#,
+    // 3 — catálogo local de productos (XLSX importado en la PC principal) y
+    //     código de barras en las líneas de consumo. Los consumos guardan su
+    //     propio nombre/precio: el catálogo no reescribe el pasado.
+    r#"
+    CREATE TABLE catalogo (
+        codigo          TEXT PRIMARY KEY,
+        descripcion     TEXT NOT NULL,
+        precio_ves      INTEGER NOT NULL CHECK (precio_ves > 0),
+        actualizado_en  TEXT NOT NULL
+    );
+    CREATE INDEX catalogo_descripcion ON catalogo(descripcion);
+
+    -- Fila única con el estado de la última importación válida.
+    CREATE TABLE catalogo_estado (
+        id              INTEGER PRIMARY KEY CHECK (id = 1),
+        ruta            TEXT NOT NULL,
+        archivo_sha     TEXT NOT NULL,
+        importado_en    TEXT NOT NULL,
+        productos       INTEGER NOT NULL DEFAULT 0,
+        errores         INTEGER NOT NULL DEFAULT 0,
+        ignorados       INTEGER NOT NULL DEFAULT 0,
+        actualizado_en  TEXT NOT NULL
+    );
+
+    -- Código de catálogo en la línea (opcional: los productos manuales no tienen).
+    ALTER TABLE consumos ADD COLUMN codigo TEXT;
+    CREATE INDEX consumos_codigo ON consumos(sesion_id, codigo);
+
+    -- Claves de idempotencia de escaneos (incluye los que sólo incrementan
+    -- una línea existente, que no crean fila en `consumos`).
+    CREATE TABLE escaneos (
+        idempotencia  TEXT PRIMARY KEY,
+        sesion_id     TEXT NOT NULL REFERENCES sesiones(id) ON DELETE CASCADE,
+        consumo_id    TEXT NOT NULL,
+        codigo        TEXT NOT NULL,
+        ts            TEXT NOT NULL
+    );
+    CREATE INDEX escaneos_sesion ON escaneos(sesion_id, ts);
+    "#,
 ];
 
 /// Abre (o crea) la base y aplica migraciones pendientes. WAL + FK +
@@ -1078,7 +1117,7 @@ mod tests {
     fn migraciones_aplican_una_vez() {
         let c = abrir_memoria().unwrap();
         let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 2);
+        assert_eq!(v, 3);
         // Aplicar de nuevo no falla ni duplica.
         migrar(&c).unwrap();
         let n: i64 = c.query_row("SELECT COUNT(*) FROM tarifas", [], |r| r.get(0)).unwrap();

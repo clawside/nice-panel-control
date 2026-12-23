@@ -94,6 +94,8 @@ export type EstadoConsumo = "pendiente" | "pagado" | "anulado";
 export interface Consumo {
   id: string;
   sesion_id: string;
+  /** Código de catálogo si se agregó por escaneo (null = agregado a mano). */
+  codigo?: string | null;
   nombre: string;
   cantidad: number;
   precio_unitario_ves: number;
@@ -168,6 +170,67 @@ export interface CuentaHistorial {
   saldo_pendiente_ves: number;
   productos_vigentes: number;
   estado_sesion: SesionHistorial["estado"];
+}
+
+// --- Catálogo XLSX y escaneo (fase 7) -------------------------------------
+
+export interface CatalogoProducto {
+  codigo: string;
+  descripcion: string;
+  precio_ves: number;
+}
+
+export interface CatalogoColumnas {
+  codigo: number;
+  descripcion: number;
+  precio: number;
+}
+
+export interface ErrorCatalogo {
+  fila: number;
+  codigo: string;
+  motivo: string;
+}
+
+export interface ArchivoCatalogo {
+  existe: boolean;
+  tamano_bytes: number;
+  modificado_en: string | null;
+  ruta: string | null;
+}
+
+export interface CatalogoEstado {
+  ruta: string | null;
+  archivo_sha: string | null;
+  importado_en: string | null;
+  actualizado_en: string | null;
+  productos: number;
+  errores: number;
+  ignorados: number;
+  mapeo: CatalogoColumnas | null;
+  archivo: ArchivoCatalogo | null;
+  sha_archivo: string | null;
+}
+
+export interface CatalogoImportacion {
+  resultado: "importado" | "sin_cambios" | "rechazado" | string;
+  motivo: string | null;
+  productos: number;
+  errores: number;
+  ignorados: number;
+  errores_fila: ErrorCatalogo[];
+  encabezados: string[];
+  mapeo: CatalogoColumnas | null;
+  estado: CatalogoEstado;
+}
+
+export interface EscanearResp {
+  encontrado: boolean;
+  producto: CatalogoProducto | null;
+  cuenta: CuentaSesion;
+  repetida: boolean;
+  incrementado: boolean;
+  aviso: string | null;
 }
 
 export interface ConfigPanel {
@@ -263,3 +326,24 @@ export const panelCuentaPago = (
   });
 export const panelCuentasPendientes = (cfg: ConfigPanel, token: string, soloPendientes: boolean, limite: number) =>
   invocar<CuentaHistorial[]>("panel_cuentas_pendientes", { cfg, token, soloPendientes, limite });
+
+// --- Catálogo y escaneo (fase 7) -----------------------------------------
+export const panelCatalogoEstado = (cfg: ConfigPanel, token: string) =>
+  invocar<CatalogoEstado>("panel_catalogo_estado", { cfg, token });
+export const panelCatalogoConfigurar = (
+  cfg: ConfigPanel,
+  token: string,
+  ruta: string | null,
+  mapeo: CatalogoColumnas | null,
+  forzar: boolean,
+  importar: boolean,
+) =>
+  invocar<CatalogoImportacion>("panel_catalogo_configurar", { cfg, token, ruta, mapeo, forzar, importar });
+export const panelCatalogoActualizar = (cfg: ConfigPanel, token: string, forzar: boolean) =>
+  invocar<CatalogoImportacion>("panel_catalogo_actualizar", { cfg, token, forzar });
+export const panelCatalogoPlantilla = (cfg: ConfigPanel, token: string, rutaDestino: string) =>
+  invocar<string>("panel_catalogo_plantilla", { cfg, token, rutaDestino });
+export const panelCatalogoBuscar = (cfg: ConfigPanel, token: string, consulta: string, limite: number) =>
+  invocar<CatalogoProducto[]>("panel_catalogo_buscar", { cfg, token, consulta, limite });
+export const panelEscanear = (cfg: ConfigPanel, token: string, sesionId: string, codigo: string, idempotencyKey: string) =>
+  invocar<EscanearResp>("panel_escanear", { cfg, token, sesionId, codigo, idempotencyKey });

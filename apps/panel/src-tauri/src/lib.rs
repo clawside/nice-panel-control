@@ -180,6 +180,55 @@ async fn panel_cuentas_pendientes(
     cliente::cuentas_pendientes(&cfg, &token, solo_pendientes, limite).await
 }
 
+// ---------------------------------------------------------------------------
+// FASE 7 — catálogo XLSX y escaneo de códigos.
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+async fn panel_catalogo_estado(cfg: ConfigPanel, token: String) -> Result<ciber_protocolo::CatalogoEstado, String> {
+    cliente::catalogo_estado(&cfg, &token).await
+}
+
+#[tauri::command]
+async fn panel_catalogo_configurar(
+    cfg: ConfigPanel,
+    token: String,
+    ruta: Option<String>,
+    mapeo: Option<ciber_protocolo::CatalogoColumnas>,
+    forzar: bool,
+    importar: bool,
+) -> Result<ciber_protocolo::CatalogoImportacion, String> {
+    cliente::catalogo_configurar(&cfg, &token, ruta, mapeo, forzar, importar).await
+}
+
+#[tauri::command]
+async fn panel_catalogo_actualizar(cfg: ConfigPanel, token: String, forzar: bool) -> Result<ciber_protocolo::CatalogoImportacion, String> {
+    cliente::catalogo_actualizar(&cfg, &token, forzar).await
+}
+
+#[tauri::command]
+async fn panel_catalogo_plantilla(cfg: ConfigPanel, token: String, ruta_destino: String) -> Result<String, String> {
+    let bytes = cliente::catalogo_plantilla(&cfg, &token).await?;
+    std::fs::write(&ruta_destino, bytes).map_err(|e| format!("no se pudo guardar la plantilla en {ruta_destino}: {e}"))?;
+    Ok(ruta_destino)
+}
+
+#[tauri::command]
+async fn panel_catalogo_buscar(cfg: ConfigPanel, token: String, consulta: String, limite: usize) -> Result<Vec<ciber_protocolo::CatalogoProducto>, String> {
+    cliente::catalogo_buscar(&cfg, &token, &consulta, limite).await
+}
+
+#[tauri::command]
+async fn panel_escanear(
+    cfg: ConfigPanel,
+    token: String,
+    sesion_id: String,
+    codigo: String,
+    idempotency_key: String,
+) -> Result<ciber_protocolo::EscanearResp, String> {
+    cliente::escanear(&cfg, &token, &sesion_id, &codigo, &idempotency_key).await
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -207,7 +256,13 @@ pub fn run() {
             panel_consumo_marcar_pagado,
             panel_consumo_revertir_pago,
             panel_cuenta_pago,
-            panel_cuentas_pendientes
+            panel_cuentas_pendientes,
+            panel_catalogo_estado,
+            panel_catalogo_configurar,
+            panel_catalogo_actualizar,
+            panel_catalogo_plantilla,
+            panel_catalogo_buscar,
+            panel_escanear
         ])
         .run(tauri::generate_context!())
         .expect("error al ejecutar Nice Panel Control");

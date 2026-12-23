@@ -697,3 +697,126 @@
   .cuenta-form { grid-template-columns: 1fr 60px 90px; }
   .cuenta-form button { grid-column: 1 / -1; }
 }
+
+/* --- Catálogo XLSX y escáner de códigos (fase 7) ------------------------- */
+
+.escaner-caja {
+  border: 1px solid var(--borde);
+  border-radius: var(--radio-sm);
+  padding: 10px 12px;
+  background: var(--fondo-sutil);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.escaner-etiqueta {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--texto);
+}
+.escaner-input {
+  width: 100%;
+  border: 2px solid var(--azul);
+  border-radius: var(--radio-sm);
+  padding: 10px 12px;
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: 0.5px;
+  background: var(--fondo-panel);
+  color: var(--texto);
+  outline: none;
+}
+.escaner-input:focus {
+  border-color: var(--naranja);
+}
+.escaner-ayuda { font-size: 11px; color: var(--texto-suave); }
+.escaner-ok {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12.5px;
+  padding: 6px 9px;
+  border-radius: var(--radio-sm);
+  background: var(--verde-superficie);
+  border: 1px solid var(--verde-borde-suave);
+  color: var(--verde-texto);
+  flex-wrap: wrap;
+}
+.escaner-ok .escaner-sub { color: var(--verde); font-weight: 700; }
+.escaner-no {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12.5px;
+  padding: 8px 9px;
+  border-radius: var(--radio-sm);
+  background: var(--pendiente-superficie);
+  border: 1px solid var(--pendiente-borde);
+  color: var(--pendiente-texto);
+}
+.escaner-buscar { display: flex; gap: 6px; margin-top: 2px; }
+.escaner-buscar input {
+  flex: 1;
+  min-width: 0;
+  border: 1px solid var(--borde);
+  border-radius: var(--radio-sm);
+  padding: 6px 8px;
+  font-size: 12.5px;
+  background: var(--fondo-panel);
+  color: var(--texto);
+}
+.escaner-resultados { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 3px; }
+.escaner-resultados .btn { text-align: left; justify-content: flex-start; width: 100%; }
+.escaner-sub { font-size: 11.5px; color: var(--texto-suave); }
+
+.consumo-codigo {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10.5px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--fondo-sutil);
+  border: 1px solid var(--borde);
+  color: var(--texto-suave);
+}
+
+.catalogo-estado { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+.chip-error {
+  background: var(--pendiente-superficie);
+  border-color: var(--pendiente-borde);
+  color: var(--pendiente-texto);
+}
+.catalogo-import {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  padding: 7px 10px;
+  border-radius: var(--radio-sm);
+  margin-bottom: 8px;
+  border: 1px solid var(--borde);
+}
+.catalogo-import.ok {
+  background: var(--verde-superficie);
+  border-color: var(--verde-borde-suave);
+  color: var(--verde-texto);
+}
+.catalogo-import.error {
+  background: var(--pendiente-superficie);
+  border-color: var(--pendiente-borde);
+  color: var(--pendiente-texto);
+}
+.catalogo-errores {
+  margin-bottom: 8px;
+  font-size: 12px;
+  color: var(--texto-suave);
+  border: 1px solid var(--borde);
+  border-radius: var(--radio-sm);
+  padding: 6px 10px;
+  background: var(--fondo-sutil);
+}
+.catalogo-errores summary { cursor: pointer; font-weight: 600; color: var(--texto); }
+.catalogo-errores ul { margin: 6px 0 0; padding-left: 18px; }
+.catalogo-errores li { margin: 2px 0; }

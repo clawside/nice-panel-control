@@ -199,7 +199,7 @@ pub fn consumo_por_id(conn: &Connection, id: &str) -> Result<Consumo> {
         .query_row(
             "SELECT id, sesion_id, nombre, cantidad, precio_unitario_ves, importe_ves, estado,
                     pagado_en, pagado_por, referencia, agregado_por, agregado_en, actualizado_en,
-                    anulado_en, anulado_por, motivo_anulacion
+                    anulado_en, anulado_por, motivo_anulacion, codigo
              FROM consumos WHERE id = ?1",
             params![id],
             |r| {
@@ -224,6 +224,7 @@ pub fn consumo_por_id(conn: &Connection, id: &str) -> Result<Consumo> {
                         .map(|s| parse_ts(&s)),
                     anulado_por: r.get(14)?,
                     motivo_anulacion: r.get(15)?,
+                    codigo: r.get(16)?,
                 })
             },
         )

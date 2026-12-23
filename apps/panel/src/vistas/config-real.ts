@@ -3,13 +3,95 @@
 // valida; aquí se muestra la última que devolvió.
 
 import type { EstadoReal } from "../lib/real";
-import { cambiarTarifaReal, refrescarHistorial, refrescarEstado } from "../lib/real";
+import {
+  actualizarCatalogo,
+  cambiarTarifaReal,
+  cargarCatalogo,
+  configurarCatalogo,
+  descargarPlantilla,
+  refrescarHistorial,
+  refrescarEstado,
+} from "../lib/real";
 import { formatearBs } from "../lib/tarifa";
 import { icono } from "../lib/iconos";
-import { toast } from "../lib/avisos";
+import { escapar, toast } from "../lib/avisos";
 import { htmlSeccionTema } from "../lib/seccion-tema";
 import { setTema, type Tema } from "../lib/tema";
 import type { VistaReal } from "./panel-real";
+
+
+/** Sección «Catálogo de productos (Excel)» (fase 7). */
+function htmlSeccionCatalogo(e: EstadoReal, esAdmin: boolean): string {
+  const c = e.catalogo;
+  const imp = e.catalogoImport;
+  const fecha = (iso: string | null | undefined) => {
+    if (!iso) return "—";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return iso;
+    const p = (n: number) => String(n).padStart(2, "0");
+    return `${p(d.getDate())}/${p(d.getMonth() + 1)} ${p(d.getHours())}:${p(d.getMinutes())}`;
+  };
+  const yaImportado = c?.importado_en ?? null;
+  const ruta = c?.ruta ?? "";
+  const mapeo = c?.mapeo ?? null;
+  const erroresFila = imp?.errores_fila ?? [];
+  return `
+      <section class="panel" id="panel-catalogo">
+        <h2>${icono("lista", 16)} Catálogo de productos (Excel)</h2>
+        <p class="desc">El servidor de esta PC importa <b>catalogo.xlsx</b> (Código · Descripción · Precio en Bs.) y lo guarda en su base. Las cajas consultan el mismo catálogo por la LAN; no hace falta tener Excel instalado.</p>
+        ${
+          c && c.importado_en
+            ? `<div class="catalogo-estado">
+            <span class="chip">${icono("check", 11)} ${c.productos} productos</span>
+            <span class="chip">${icono("reloj", 11)} Última importación: ${fecha(c.importado_en)}</span>
+            ${c.errores ? `<span class="chip chip-error">${icono("alerta", 11)} ${c.errores} fila${c.errores === 1 ? "" : "s"} con problemas</span>` : `<span class="chip">${icono("check", 11)} Sin errores</span>`}
+            ${c.archivo ? `<span class="chip">${icono("escudo", 11)} Archivo: ${c.archivo.existe ? `${Math.round(c.archivo.tamano_bytes / 1024)} KB` : "no encontrado"}</span>` : ""}
+          </div>`
+            : `<div class="catalogo-estado"><span class="chip">Sin catálogo importado todavía</span></div>`
+        }
+        ${
+          imp
+            ? `<div class="catalogo-import ${imp.resultado === "rechazado" ? "error" : "ok"}" role="status">
+            ${
+              imp.resultado === "importado"
+                ? `${icono("check", 13)} Importado: <b>${imp.productos} productos</b>${imp.errores ? ` · ${imp.errores} filas con problemas` : ""}.`
+                : imp.resultado === "sin_cambios"
+                  ? `${icono("info", 13)} El archivo no cambió desde la última importación (${imp.productos} productos).`
+                  : `${icono("alerta", 13)} <b>No se importó:</b> ${escapar(imp.motivo ?? "archivo inválido")}. Se conserva el catálogo anterior.`
+            }
+          </div>`
+            : ""
+        }
+        ${
+          erroresFila.length
+            ? `<details class="catalogo-errores"><summary>Ver filas con problemas (${erroresFila.length})</summary><ul>${erroresFila
+                .slice(0, 50)
+                .map((x) => `<li>Fila ${x.fila}${x.codigo ? ` · código ${escapar(x.codigo)}` : ""}: ${escapar(x.motivo)}</li>`)
+                .join("")}</ul></details>`
+            : ""
+        }
+        <div class="form-grid">
+          <div class="campo">
+            <label for="cat-ruta">Ruta del archivo (en la PC principal)</label>
+            <input id="cat-ruta" type="text" data-campo="cat_ruta" value="${escapar(ruta)}" placeholder="C:\\NicePanel\\catalogo.xlsx" spellcheck="false" ${esAdmin ? "" : "disabled"} />
+          </div>
+        </div>
+        <div class="form-grid">
+          <div class="campo"><label for="cat-cod">Columna «Código» (nº)</label><input id="cat-cod" type="number" min="1" step="1" data-campo="cat_cod" value="${(mapeo?.codigo ?? 0) + 1}" ${esAdmin ? "" : "disabled"} /></div>
+          <div class="campo"><label for="cat-desc">Columna «Descripción» (nº)</label><input id="cat-desc" type="number" min="1" step="1" data-campo="cat_desc" value="${(mapeo?.descripcion ?? 1) + 1}" ${esAdmin ? "" : "disabled"} /></div>
+          <div class="campo"><label for="cat-precio">Columna «Precio» (nº)</label><input id="cat-precio" type="number" min="1" step="1" data-campo="cat_precio" value="${(mapeo?.precio ?? 2) + 1}" ${esAdmin ? "" : "disabled"} /></div>
+        </div>
+        <p class="desc">Si tu Excel tiene otros encabezados, ajusta los números de columna (1 = primera columna). El código se guarda como texto: conserva ceros iniciales (000101).</p>
+        <div class="fila-botones">
+          <button class="btn btn-primario chico" data-accion="cat-importar" ${esAdmin ? "" : "disabled"}>${icono("check", 13)} Importar catálogo</button>
+          <button class="btn btn-secundario chico" data-accion="cat-actualizar" ${esAdmin ? "" : "disabled"}>${icono("refrescar", 13)} Actualizar catálogo</button>
+          <button class="btn btn-secundario chico" data-accion="cat-forzar" ${esAdmin ? "" : "disabled"} title="Reimporta aunque el archivo no haya cambiado">${icono("rayo", 13)} Reimportar forzado</button>
+          <button class="btn btn-ghost chico" data-accion="cat-plantilla" ${esAdmin ? "" : "disabled"}>${icono("lista", 13)} Descargar plantilla</button>
+          <button class="btn btn-ghost chico" data-accion="cat-refrescar">${icono("refrescar", 13)} Refrescar estado</button>
+        </div>
+        <p class="desc">Cuando reemplaces <b>catalogo.xlsx</b> en la carpeta, el servidor lo detecta solo (cada ~10 s) y lo importa de forma atómica si es válido. Si el archivo está dañado o bloqueado por Excel, se conserva el último catálogo válido.</p>
+      </section>`;
+}
 
 export function crearVistaConfigReal(e: EstadoReal): VistaReal {
   let manejadores: Array<() => void> = [];
@@ -61,6 +143,8 @@ export function crearVistaConfigReal(e: EstadoReal): VistaReal {
 
       ${tarifaBlock}
 
+      ${htmlSeccionCatalogo(e, esAdmin)}
+
       <section class="panel">
         <h2>Respaldo y auditoría</h2>
         <p class="desc">El respaldo de la base se hace en el servidor (VACUUM INTO). Desde aquí puedes pedir uno indicando la ruta local de la PC principal.</p>
@@ -77,6 +161,7 @@ export function crearVistaConfigReal(e: EstadoReal): VistaReal {
   }
 
   function montar(raiz: HTMLElement) {
+    if (e.token && !e.catalogo) void cargarCatalogo();
     // Selector de tema (Claro / Oscuro / Sistema): aplica al instante y se
     // persiste en localStorage; el CSS se resuelve con data-tema.
     const alCambioTema = (ev: Event) => {
@@ -105,6 +190,51 @@ export function crearVistaConfigReal(e: EstadoReal): VistaReal {
         };
         const ok = await cambiarTarifaReal(t);
         toast(ok ? "Tarifa actualizada en el servidor" : "El servidor rechazó la tarifa (revisa valores)", ok ? "ok" : "info");
+        return;
+      }
+      if (accion === "cat-actualizar") {
+        const r = await actualizarCatalogo(false);
+        toast(
+          r?.resultado === "importado"
+            ? `Catálogo importado: ${r.productos} productos`
+            : r?.resultado === "sin_cambios"
+              ? "El archivo no cambió"
+              : `No se importó: ${r?.motivo ?? "error"}`,
+          r?.resultado === "rechazado" ? "info" : "ok",
+        );
+        return;
+      }
+      if (accion === "cat-forzar") {
+        const r = await actualizarCatalogo(true);
+        toast(r?.resultado === "importado" ? `Catálogo reimportado: ${r.productos} productos` : `No se importó: ${r?.motivo ?? "error"}`, r?.resultado === "importado" ? "ok" : "info");
+        return;
+      }
+      if (accion === "cat-refrescar") {
+        await cargarCatalogo();
+        toast("Estado del catálogo actualizado");
+        return;
+      }
+      if (accion === "cat-plantilla") {
+        const ruta = raiz.querySelector<HTMLInputElement>('[data-campo="cat_ruta"]')?.value.trim() ?? "";
+        const destino = ruta || "catalogo.xlsx";
+        const r = await descargarPlantilla(destino);
+        toast(r ? `Plantilla guardada en ${r}` : "No se pudo guardar la plantilla", r ? "ok" : "info");
+        return;
+      }
+      if (accion === "cat-importar") {
+        const ruta = raiz.querySelector<HTMLInputElement>('[data-campo="cat_ruta"]')?.value.trim() ?? "";
+        const n = (c: string, def: number) => {
+          const v = Number(raiz.querySelector<HTMLInputElement>(`[data-campo="${c}"]`)?.value ?? "");
+          return Number.isFinite(v) && v >= 1 ? Math.trunc(v) - 1 : def;
+        };
+        const mapeo = { codigo: n("cat_cod", 0), descripcion: n("cat_desc", 1), precio: n("cat_precio", 2) };
+        const r = await configurarCatalogo(ruta || null, mapeo, false, true);
+        toast(
+          r?.resultado === "importado"
+            ? `Catálogo importado: ${r.productos} productos${r.errores ? ` (${r.errores} filas con problemas)` : ""}`
+            : `No se importó: ${r?.motivo ?? "error"}`,
+          r?.resultado === "importado" ? "ok" : "info",
+        );
         return;
       }
       if (accion === "refrescar-estado") {

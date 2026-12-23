@@ -6,5 +6,6 @@
 
 pub mod api;
 pub mod auth;
+pub mod catalogo;
 pub mod consumos;
 pub mod db;

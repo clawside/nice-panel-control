@@ -10,7 +10,7 @@
 import { formatearBs, formatearCronometro } from "../lib/tarifa";
 import { icono } from "../lib/iconos";
 import { escapar } from "../lib/avisos";
-import type { CambioConsumo, Consumo, CuentaSesion } from "../lib/red";
+import type { CambioConsumo, Consumo, CuentaSesion, CatalogoProducto, EscanearResp } from "../lib/red";
 
 const ACCION_ETIQUETA: Record<string, string> = {
   agregado: "Agregado",
@@ -44,7 +44,7 @@ function filaConsumo(c: Consumo, soloLectura: boolean, editando: boolean): strin
           <span class="consumo-badge ${c.estado}">${etiqueta}</span>
         </div>
         <div class="consumo-meta">
-          ${c.cantidad} × ${formatearBs(c.precio_unitario_ves)} ·
+          ${c.codigo ? `<span class="consumo-codigo" title="Código de barras">${escapar(c.codigo)}</span> · ` : ""}${c.cantidad} × ${formatearBs(c.precio_unitario_ves)} ·
           ${escapar(c.agregado_por)} · ${fechaCorta(c.agregado_en)}
           ${esPagado && c.pagado_por ? ` · cobró ${escapar(c.pagado_por)} ${fechaCorta(c.pagado_en)}${c.referencia ? ` · ref. ${escapar(c.referencia)}` : ""}` : ""}
           ${esAnulado && c.motivo_anulacion ? ` · ${escapar(c.motivo_anulacion)}` : ""}
@@ -104,6 +104,38 @@ export interface EstadoCuentaUI {
   error: string | null;
   pcNombre: string;
   editando?: string | null;
+  /** Último escaneo (para confirmación visual). */
+  ultimoEscaneo?: EscanearResp | null;
+  /** Última búsqueda manual cuando el código no existe. */
+  busqueda?: { consulta: string; resultados: CatalogoProducto[] } | null;
+}
+
+/** Bloque de confirmación/no-encontrado tras escanear. */
+function htmlEscaneoResultado(ui: EstadoCuentaUI): string {
+  const r = ui.ultimoEscaneo;
+  if (!r) return "";
+  if (r.encontrado) {
+    const p = r.producto;
+    const mas = r.incrementado ? ' <span class="escaner-sub">(+1)</span>' : "";
+    return `<div class="escaner-ok" role="status">${icono("check", 13)} <b>${escapar(p?.descripcion ?? "")}</b>${mas} · ${formatearBs(p?.precio_ves ?? 0)} · ${escapar(p?.codigo ?? "")}</div>`;
+  }
+  const consulta = ui.busqueda?.consulta ?? "";
+  const resultados = ui.busqueda?.resultados ?? [];
+  const items = resultados
+    .map(
+      (p) =>
+        `<li><button class="btn btn-ghost chico" type="button" data-cuenta-accion="agregar-codigo" data-codigo="${escapar(p.codigo)}"><b>${escapar(p.codigo)}</b> · ${escapar(p.descripcion)} · ${formatearBs(p.precio_ves)}</button></li>`,
+    )
+    .join("");
+  const vacio = ui.busqueda && resultados.length === 0 ? `<div class="escaner-sub">Sin coincidencias en el catálogo.</div>` : "";
+  return `<div class="escaner-no" role="alert">${icono("alerta", 13)} <b>Producto no encontrado</b> · código «${escapar(consulta || "—")}»
+    <div class="escaner-buscar">
+      <input data-buscar-catalogo type="text" placeholder="Buscar por código o descripción…" value="${escapar(consulta)}" />
+      <button class="btn btn-secundario chico" type="button" data-cuenta-accion="buscar-catalogo">${icono("rayo", 12)} Buscar</button>
+    </div>
+    <ul class="escaner-resultados">${items}</ul>
+    ${vacio}
+  </div>`;
 }
 
 /** Contenido del panel lateral. Devuelve el HTML de la sección. */
@@ -139,6 +171,17 @@ export function htmlPanelCuenta(ui: EstadoCuentaUI, cerrando: boolean): string {
     ${cabecera}
     ${ui.error ? `<div class="banner-error" role="alert">${icono("alerta", 14)} ${escapar(ui.error)}</div>` : ""}
     <div class="cuenta-cuerpo">
+      ${
+        cerrando
+          ? ""
+          : `<div class="escaner-caja">
+        <label class="escaner-etiqueta" for="escaner-input">${icono("lista", 13)} Escanear código</label>
+        <input id="escaner-input" class="escaner-input" data-escaner-input type="text" inputmode="numeric" autocomplete="off"
+               placeholder="Apunta el lector aquí y dispara…" aria-label="Escanear código" />
+        <div class="escaner-ayuda">Lector USB tipo teclado: al leer el código termina con Enter.</div>
+        ${htmlEscaneoResultado(ui)}
+      </div>`
+      }
       <form class="cuenta-form" data-cuenta-form autocomplete="off">
         <input name="nombre" type="text" maxlength="80" placeholder="Producto o servicio (ej. agua, impresión)" required />
         <input name="cantidad" type="number" min="1" max="999" step="1" value="1" aria-label="Cantidad" required />
@@ -187,6 +230,9 @@ export function montarPanelCuenta(
     alCerrar: () => void;
     alEditarLinea?: (consumoId: string) => void;
     alCancelarEdicion?: () => void;
+    alEscanear?: (codigo: string) => Promise<void>;
+    alBuscarCatalogo?: (consulta: string) => Promise<void>;
+    alAgregarCodigo?: (codigo: string) => Promise<void>;
     alAgregar: (nombre: string, cantidad: number, precio: number) => Promise<void>;
     alEditar: (consumoId: string, cantidad: number, precio: number, motivo: string | null) => Promise<void>;
     alAnular: (consumoId: string) => Promise<void>;
@@ -204,6 +250,16 @@ export function montarPanelCuenta(
     if (accion === "cancelar-edicion") return acciones.alCancelarEdicion?.();
     if (!consumoId) return;
     if (accion === "editar") return acciones.alEditarLinea?.(consumoId);
+    if (accion === "buscar-catalogo") {
+      const inp = raiz.querySelector<HTMLInputElement>("[data-buscar-catalogo]");
+      await acciones.alBuscarCatalogo?.(inp?.value.trim() ?? "");
+      return;
+    }
+    if (accion === "agregar-codigo") {
+      const cod = el.dataset.codigo;
+      if (cod) await acciones.alAgregarCodigo?.(cod);
+      return;
+    }
     if (accion === "anular") return acciones.alAnular(consumoId);
     if (accion === "pagar-linea") return acciones.alPagarLinea(consumoId);
     if (accion === "revertir") return acciones.alRevertir(consumoId);
@@ -253,10 +309,33 @@ export function montarPanelCuenta(
       await acciones.alRegistrarPago(importe, referencia);
     }
   };
+  const alKeydown = async (ev: KeyboardEvent) => {
+    const el = ev.target as HTMLElement | null;
+    if (!el) return;
+    // El lector USB envía el código seguido de Enter: se atiende el Enter.
+    if (el.matches("[data-escaner-input]") && ev.key === "Enter") {
+      ev.preventDefault();
+      const input = el as HTMLInputElement;
+      const code = input.value.trim();
+      if (!code) return;
+      input.value = "";
+      await acciones.alEscanear?.(code);
+      // Devolver el foco al campo para el siguiente escaneo.
+      raiz.querySelector<HTMLInputElement>("[data-escaner-input]")?.focus();
+      return;
+    }
+    if (el.matches("[data-buscar-catalogo]") && ev.key === "Enter") {
+      ev.preventDefault();
+      await acciones.alBuscarCatalogo?.((el as HTMLInputElement).value.trim());
+      return;
+    }
+  };
   raiz.addEventListener("click", alClic);
   raiz.addEventListener("submit", alSubmit);
+  raiz.addEventListener("keydown", alKeydown);
   return () => {
     raiz.removeEventListener("click", alClic);
     raiz.removeEventListener("submit", alSubmit);
+    raiz.removeEventListener("keydown", alKeydown);
   };
 }

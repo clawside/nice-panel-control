@@ -15,11 +15,12 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use ciber_protocolo::{
-    AgregarConsumoReq, AnularConsumoReq, CambiarTarifaReq, CambioConsumo, CorregirConsumoReq,
-    CuentaHistorial, CuentaResp, CuentaSesion, ErrorApi, EstadoPc, EstadoResp, FinalizarSesionReq,
-    FinalizarSesionResp, HeartbeatAgente, HeartbeatResp, IniciarSesionReq, IniciarSesionResp,
-    LoginReq, LoginResp, MarcarPagadoReq, RegistrarPagoReq, RevertirPagoReq, Rol, SaludResp,
-    SesionHistorial, TarifaDto, API_VERSION,
+    AgregarConsumoReq, AnularConsumoReq, CambiarTarifaReq, CambioConsumo, CatalogoEstado,
+    CatalogoImportacion, CatalogoProducto, ConfigCatalogoReq, CorregirConsumoReq, CuentaHistorial,
+    CuentaResp, CuentaSesion, ErrorApi, EscanearReq, EscanearResp, EstadoPc, EstadoResp,
+    FinalizarSesionReq, FinalizarSesionResp, HeartbeatAgente, HeartbeatResp, IniciarSesionReq,
+    IniciarSesionResp, LoginReq, LoginResp, MarcarPagadoReq, RegistrarPagoReq, RevertirPagoReq,
+    Rol, SaludResp, SesionHistorial, TarifaDto, API_VERSION,
 };
 use ciber_tarifa::Tarifa;
 use rusqlite::Connection;
@@ -410,6 +411,14 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/v1/consumos/{consumo_id}/revertir", post(revertir_consumo_pago))
         .route("/api/v1/cuentas/{sesion_id}/pagos", post(registrar_pago))
         .route("/api/v1/cuentas-pendientes", get(cuentas_pendientes))
+        // Catálogo de productos (fase 7): sólo el servidor de la PC principal
+        // lee el XLSX; las dos cajas consultan y escanean por la API LAN.
+        .route("/api/v1/catalogo", get(catalogo_estado).post(catalogo_configurar))
+        .route("/api/v1/catalogo/actualizar", post(catalogo_actualizar))
+        .route("/api/v1/catalogo/plantilla", get(catalogo_plantilla))
+        .route("/api/v1/catalogo/buscar", get(catalogo_buscar))
+        .route("/api/v1/catalogo/producto/{codigo}", get(catalogo_producto))
+        .route("/api/v1/cuentas/{sesion_id}/escanear", post(escanear))
         .with_state(state)
 }
 
@@ -817,6 +826,228 @@ async fn cuentas_pendientes(
     };
     match dom::cuentas_historicas(&conn, solo_pendientes, limite) {
         Ok(v) => Json::<Vec<CuentaHistorial>>(v).into_response(),
+        Err(e) => respuesta_error(e),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Catálogo de productos y escaneo (fase 7).
+// ---------------------------------------------------------------------------
+
+/// Estado del catálogo (fecha de importación, cantidad, errores, archivo).
+async fn catalogo_estado(State(state): State<SharedState>, headers: HeaderMap) -> Response {
+    if let Err(e) = exigir_admin(&state, &headers) {
+        return respuesta_error(e);
+    }
+    let conn = match state.db.lock() {
+        Ok(c) => c,
+        Err(_) => return respuesta_error(Error::Base("mutex".into())),
+    };
+    match crate::catalogo::estado_catalogo(&conn) {
+        Ok(mut e) => {
+            e.archivo = archivo_catalogo(&conn);
+            e.sha_archivo = e.archivo.as_ref().and_then(|a| a.ruta.as_ref()).and_then(|r| {
+                std::fs::read(r).ok().map(|b| {
+                    use sha2::{Digest, Sha256};
+                    let mut h = Sha256::new();
+                    h.update(&b);
+                    format!("{:x}", h.finalize())
+                })
+            });
+            Json(e).into_response()
+        }
+        Err(e) => respuesta_error(e),
+    }
+}
+
+fn archivo_catalogo(conn: &Connection) -> Option<ciber_protocolo::ArchivoCatalogo> {
+    let ruta = crate::catalogo::ruta_efectiva(conn)?;
+    let meta = std::fs::metadata(&ruta).ok();
+    Some(ciber_protocolo::ArchivoCatalogo {
+        existe: meta.is_some(),
+        tamano_bytes: meta.as_ref().map(|m| m.len()).unwrap_or(0),
+        modificado_en: meta
+            .as_ref()
+            .and_then(|m| m.modified().ok())
+            .map(|t| chrono::DateTime::<chrono::Utc>::from(t)),
+        ruta: Some(ruta.display().to_string()),
+    })
+}
+
+/// Configura ruta/mapeo del catálogo y, si se pide, importa de una vez.
+async fn catalogo_configurar(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Json(req): Json<ConfigCatalogoReq>,
+) -> Response {
+    let (usuario, _) = match exigir_admin_role(&state, &headers) {
+        Ok(x) => x,
+        Err(e) => return respuesta_error(e),
+    };
+    let conn = match state.db.lock() {
+        Ok(c) => c,
+        Err(_) => return respuesta_error(Error::Base("mutex".into())),
+    };
+    let ruta = req.ruta.as_deref().map(|r| sanitizar(r.trim(), 260));
+    if let Err(e) = crate::catalogo::configurar_catalogo(&conn, ruta.as_deref(), req.mapeo, &usuario) {
+        return respuesta_error(e);
+    }
+    if !req.importar {
+        return match crate::catalogo::estado_catalogo(&conn) {
+            Ok(mut e) => {
+                e.archivo = archivo_catalogo(&conn);
+                Json(e).into_response()
+            }
+            Err(e) => respuesta_error(e),
+        };
+    }
+    let ruta_path = ruta.as_deref().filter(|r| !r.is_empty()).map(std::path::PathBuf::from);
+    let r = crate::catalogo::actualizar_catalogo(&conn, ruta_path.as_deref(), req.mapeo, &usuario, req.forzar);
+    match crate::catalogo::estado_catalogo(&conn) {
+        Ok(mut estado) => {
+            estado.archivo = archivo_catalogo(&conn);
+            Json(importacion_a_dto(r, estado)).into_response()
+        }
+        Err(e) => respuesta_error(e),
+    }
+}
+
+/// «Actualizar catálogo» manual.
+async fn catalogo_actualizar(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Query(q): Query<FiltroImportar>,
+) -> Response {
+    let (usuario, _) = match exigir_admin_role(&state, &headers) {
+        Ok(x) => x,
+        Err(e) => return respuesta_error(e),
+    };
+    let forzar = matches!(q.forzar.as_deref(), Some("1") | Some("true") | Some("si"));
+    let conn = match state.db.lock() {
+        Ok(c) => c,
+        Err(_) => return respuesta_error(Error::Base("mutex".into())),
+    };
+    let r = crate::catalogo::actualizar_catalogo(&conn, None, None, &usuario, forzar);
+    match crate::catalogo::estado_catalogo(&conn) {
+        Ok(mut estado) => {
+            estado.archivo = archivo_catalogo(&conn);
+            Json(importacion_a_dto(r, estado)).into_response()
+        }
+        Err(e) => respuesta_error(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct FiltroImportar {
+    forzar: Option<String>,
+}
+
+fn importacion_a_dto(r: crate::catalogo::ImportacionCompleta, estado: CatalogoEstado) -> CatalogoImportacion {
+    use crate::catalogo::ResultadoImport; 
+    let (resultado, motivo, productos, errores) = match &r.resultado {
+        ResultadoImport::Importado { productos, errores, .. } => ("importado", None, *productos, *errores),
+        ResultadoImport::SinCambios { productos, .. } => ("sin_cambios", None, *productos, estado.errores),
+        ResultadoImport::Rechazado { motivo, errores } => ("rechazado", Some(motivo.clone()), 0, *errores),
+    };
+    CatalogoImportacion {
+        resultado: resultado.to_string(),
+        motivo,
+        productos,
+        errores,
+        ignorados: errores,
+        errores_fila: r.errores_fila,
+        encabezados: r.encabezados,
+        mapeo: r.mapeo_usado.or(estado.mapeo),
+        estado,
+    }
+}
+
+/// Plantilla `catalogo.xlsx` (se descarga como archivo).
+async fn catalogo_plantilla(State(state): State<SharedState>, headers: HeaderMap) -> Response {
+    if let Err(e) = exigir_admin(&state, &headers) {
+        return respuesta_error(e);
+    }
+    match crate::catalogo::generar_plantilla() {
+        Ok(bytes) => (
+            StatusCode::OK,
+            [
+                ("content-type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+                ("content-disposition", "attachment; filename=\"catalogo.xlsx\""),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Err(e) => respuesta_error(Error::Base(e)),
+    }
+}
+
+#[derive(Deserialize)]
+struct FiltroBuscar {
+    q: Option<String>,
+    limite: Option<usize>,
+}
+
+/// Búsqueda manual por código o descripción (para «Producto no encontrado»).
+async fn catalogo_buscar(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Query(f): Query<FiltroBuscar>,
+) -> Response {
+    if let Err(e) = exigir_admin(&state, &headers) {
+        return respuesta_error(e);
+    }
+    let q = sanitizar(f.q.as_deref().unwrap_or("").trim(), 80);
+    let limite = f.limite.unwrap_or(20);
+    let conn = match state.db.lock() {
+        Ok(c) => c,
+        Err(_) => return respuesta_error(Error::Base("mutex".into())),
+    };
+    match crate::catalogo::buscar_productos(&conn, &q, limite) {
+        Ok(v) => Json::<Vec<CatalogoProducto>>(v).into_response(),
+        Err(e) => respuesta_error(e),
+    }
+}
+
+async fn catalogo_producto(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Path(codigo): Path<String>,
+) -> Response {
+    if let Err(e) = exigir_admin(&state, &headers) {
+        return respuesta_error(e);
+    }
+    let codigo = sanitizar(codigo.trim(), 80);
+    let conn = match state.db.lock() {
+        Ok(c) => c,
+        Err(_) => return respuesta_error(Error::Base("mutex".into())),
+    };
+    match crate::catalogo::buscar_producto(&conn, &codigo) {
+        Ok(Some(p)) => Json(p).into_response(),
+        Ok(None) => respuesta_error(Error::NoEncontrado(format!("producto {codigo}"))),
+        Err(e) => respuesta_error(e),
+    }
+}
+
+/// Escanea un código en una sesión: búsqueda exacta + alta/incremento.
+async fn escanear(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Path(sesion_id): Path<String>,
+    Json(req): Json<EscanearReq>,
+) -> Response {
+    let (usuario, _) = match exigir_admin(&state, &headers) {
+        Ok(x) => x,
+        Err(e) => return respuesta_error(e),
+    };
+    let sid = sanitizar(sesion_id.trim(), 128);
+    let codigo = sanitizar(req.codigo.trim(), 80);
+    let key = sanitizar(req.idempotency_key.trim(), 128);
+    let conn = match state.db.lock() {
+        Ok(c) => c,
+        Err(_) => return respuesta_error(Error::Base("mutex".into())),
+    };
+    match crate::catalogo::escanear_y_agregar(&conn, &sid, &codigo, &usuario, &key) {
+        Ok(r) => Json::<EscanearResp>(r).into_response(),
         Err(e) => respuesta_error(e),
     }
 }

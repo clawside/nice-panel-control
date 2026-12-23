@@ -92,6 +92,11 @@ function huellaReal(e: EstadoReal): string {
     cuentasActivas: e.cuentasPorSesion,
     cuentasPendientes: e.cuentasPendientes.length,
     cuentaEditando: e.cuentaEditando,
+    // Catálogo y escaneo (fase 7).
+    ultimoEscaneo: e.ultimoEscaneo,
+    busquedaCatalogo: e.busquedaCatalogo,
+    catalogo: e.catalogo,
+    catalogoImport: e.catalogoImport,
   });
 }
 

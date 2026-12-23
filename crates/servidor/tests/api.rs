@@ -752,3 +752,184 @@ async fn consumos_requieren_token_y_persistencia() {
     let (st, _) = enviar(&app, "GET", "/api/v1/cuentas/ses-nope", Some("basura"), None).await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
 }
+
+// ===========================================================================
+// Catálogo XLSX y escaneo de códigos (fase 7) — integración HTTP.
+// ===========================================================================
+
+fn xlsx_catalogo(rows: &[(&str, &str, &str)]) -> Vec<u8> {
+    use rust_xlsxwriter::Workbook;
+    let mut wb = Workbook::new();
+    let h = wb.add_worksheet();
+    h.write_string(0, 0, "Código").unwrap();
+    h.write_string(0, 1, "Descripción").unwrap();
+    h.write_string(0, 2, "Precio (Bs.)").unwrap();
+    let fmt = rust_xlsxwriter::Format::new().set_num_format("@");
+    for (i, (c, d, p)) in rows.iter().enumerate() {
+        h.write_string_with_format((i + 1) as u32, 0, *c, &fmt).unwrap();
+        h.write_string((i + 1) as u32, 1, *d).unwrap();
+        h.write_string((i + 1) as u32, 2, *p).unwrap();
+    }
+    wb.save_to_buffer().unwrap()
+}
+
+#[tokio::test]
+async fn catalogo_http_importar_escanear_y_reimportar() {
+    let (app, token) = app_con_admin().await;
+    let sid = sesion_activa(&app, &token, "PC-01", "cat-s1").await;
+
+    // Escribir un catalogo.xlsx en tmp y configurarlo por API (importar=true).
+    let dir = std::env::temp_dir().join(format!("np-api-cat-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ruta = dir.join("catalogo.xlsx");
+    std::fs::write(&ruta, xlsx_catalogo(&[("000101", "Agua", "50"), ("000102", "Impresión", "30")])).unwrap();
+
+    let (st, v) = enviar(
+        &app,
+        "POST",
+        "/api/v1/catalogo",
+        Some(&token),
+        Some(serde_json::json!({"ruta": ruta.to_str().unwrap(), "importar": true})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["resultado"], "importado");
+    assert_eq!(v["productos"], 2);
+    assert_eq!(v["estado"]["productos"], 2);
+
+    // GET estado
+    let (st, v) = enviar(&app, "GET", "/api/v1/catalogo", Some(&token), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(v["productos"], 2);
+    assert!(v["importado_en"].is_string());
+    assert_eq!(v["archivo"]["existe"], true);
+
+    // sin cambios
+    let (st, v) = enviar(&app, "POST", "/api/v1/catalogo/actualizar", Some(&token), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(v["resultado"], "sin_cambios");
+
+    // escanear "000101" (con ceros iniciales)
+    let (st, v) = enviar(
+        &app,
+        "POST",
+        &format!("/api/v1/cuentas/{sid}/escanear"),
+        Some(&token),
+        Some(serde_json::json!({"codigo":"000101","idempotency_key":"e1"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["encontrado"], true);
+    assert_eq!(v["producto"]["codigo"], "000101");
+    assert_eq!(v["producto"]["descripcion"], "Agua");
+    assert_eq!(v["cuenta"]["subtotal_productos_ves"], 50);
+    assert_eq!(v["repetida"], false);
+
+    // escanear de nuevo con clave nueva → incrementa (1 línea, cantidad 2)
+    let (st, v) = enviar(
+        &app,
+        "POST",
+        &format!("/api/v1/cuentas/{sid}/escanear"),
+        Some(&token),
+        Some(serde_json::json!({"codigo":"000101","idempotency_key":"e2"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(v["incrementado"], true);
+    assert_eq!(v["cuenta"]["consumos"].as_array().unwrap().len(), 1);
+    assert_eq!(v["cuenta"]["consumos"][0]["cantidad"], 2);
+    assert_eq!(v["cuenta"]["subtotal_productos_ves"], 100);
+
+    // mismo escanear con MISMA clave → repetida, sin duplicar
+    let (st, v) = enviar(
+        &app,
+        "POST",
+        &format!("/api/v1/cuentas/{sid}/escanear"),
+        Some(&token),
+        Some(serde_json::json!({"codigo":"000101","idempotency_key":"e2"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(v["repetida"], true);
+    assert_eq!(v["cuenta"]["consumos"][0]["cantidad"], 2);
+
+    // código desconocido → no encontrado, no toca la cuenta
+    let (st, v) = enviar(
+        &app,
+        "POST",
+        &format!("/api/v1/cuentas/{sid}/escanear"),
+        Some(&token),
+        Some(serde_json::json!({"codigo":"999999","idempotency_key":"e3"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(v["encontrado"], false);
+    assert_eq!(v["aviso"], "Producto no encontrado");
+    assert_eq!(v["cuenta"]["subtotal_productos_ves"], 100);
+
+    // búsqueda manual
+    let (st, v) = enviar(&app, "GET", "/api/v1/catalogo/buscar?q=impres", Some(&token), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(v.as_array().unwrap().len(), 1);
+    assert_eq!(v[0]["codigo"], "000102");
+
+    // reemplazar archivo con precio nuevo (50 → 70): el escaneo crea línea nueva
+    std::fs::write(&ruta, xlsx_catalogo(&[("000101", "Agua", "70"), ("000102", "Impresión", "30")])).unwrap();
+    let (st, v) = enviar(&app, "POST", "/api/v1/catalogo/actualizar", Some(&token), None).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["resultado"], "importado");
+    let (st, v) = enviar(
+        &app,
+        "POST",
+        &format!("/api/v1/cuentas/{sid}/escanear"),
+        Some(&token),
+        Some(serde_json::json!({"codigo":"000101","idempotency_key":"e4"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(v["incrementado"], false);
+    let consumos = v["cuenta"]["consumos"].as_array().unwrap();
+    assert_eq!(consumos.len(), 2);
+    assert_eq!(consumos[0]["precio_unitario_ves"], 50); // la anterior conserva su precio
+    assert_eq!(consumos[1]["precio_unitario_ves"], 70);
+    // 2×50 (la línea previa conservada) + 1×70 (la nueva) = 170
+    assert_eq!(v["cuenta"]["subtotal_productos_ves"], 170);
+
+    // archivo dañado → rechazado y se conserva el catálogo
+    std::fs::write(&ruta, b"no es xlsx").unwrap();
+    let (st, v) = enviar(&app, "POST", "/api/v1/catalogo/actualizar", Some(&token), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(v["resultado"], "rechazado");
+    let (st, v) = enviar(&app, "GET", "/api/v1/catalogo/producto/000101", Some(&token), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(v["precio_ves"], 70);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn catalogo_plantilla_y_permisos() {
+    let (app, token) = app_con_admin().await;
+    let (st, _) = enviar(&app, "GET", "/api/v1/catalogo", None, None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let (st, _) = enviar(&app, "GET", "/api/v1/catalogo/plantilla", None, None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/catalogo/plantilla")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let ct = resp.headers().get("content-type").unwrap().to_str().unwrap().to_string();
+    assert!(ct.contains("spreadsheetml"));
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    // ZIP/XLSX empieza con PK
+    assert_eq!(&bytes[0..2], b"PK");
+}

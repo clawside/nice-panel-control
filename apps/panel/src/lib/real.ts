@@ -15,7 +15,13 @@
 import {
   hayTauri,
   panelCambiarTarifa,
+  panelCatalogoActualizar,
+  panelCatalogoBuscar,
+  panelCatalogoConfigurar,
+  panelCatalogoEstado,
+  panelCatalogoPlantilla,
   panelConfig,
+  panelEscanear,
   panelConsumoAgregar,
   panelConsumoAnular,
   panelConsumoCorregir,
@@ -33,7 +39,12 @@ import {
   panelLogin,
   panelProbarConexion,
   type CambioConsumo,
+  type CatalogoColumnas,
+  type CatalogoEstado,
+  type CatalogoImportacion,
+  type CatalogoProducto,
   type ConfigPanel,
+  type EscanearResp,
   type CuentaHistorial,
   type CuentaResp,
   type CuentaSesion,
@@ -80,6 +91,14 @@ export interface EstadoReal {
   cuentaEditando: string | null;
   /** Resumen de cuenta por sesión activa (para la tarjeta). */
   cuentasPorSesion: Record<string, CuentaSesion>;
+  /** Estado del catálogo XLSX (fase 7). */
+  catalogo: CatalogoEstado | null;
+  /** Última importación/actualización de catálogo (avisos de la vista). */
+  catalogoImport: CatalogoImportacion | null;
+  /** Último resultado de escaneo (confirmación visual). */
+  ultimoEscaneo: EscanearResp | null;
+  /** Búsqueda manual del catálogo (cuando el código no existe). */
+  busquedaCatalogo: { consulta: string; resultados: CatalogoProducto[] } | null;
 }
 
 type Oyente = () => void;
@@ -103,6 +122,10 @@ let estado: EstadoReal = {
   cuentasPendientes: [],
   cuentasPorSesion: {},
   cuentaEditando: null,
+  catalogo: null,
+  catalogoImport: null,
+  ultimoEscaneo: null,
+  busquedaCatalogo: null,
 };
 
 let sondeoTimer: number | null = null;
@@ -634,4 +657,149 @@ export function segundosDesde(inicioIso: string): number {
   const t = Date.parse(inicioIso);
   if (Number.isNaN(t)) return 0;
   return Math.max(0, Math.floor((Date.now() - t) / 1000));
+}
+
+
+// ---------------------------------------------------------------------------
+// Catálogo XLSX y escaneo de códigos (fase 7).
+// ---------------------------------------------------------------------------
+
+/** Carga el estado del catálogo (fecha, cantidad, errores, archivo). */
+export async function cargarCatalogo() {
+  const token = estado.token;
+  if (!token) return;
+  try {
+    const c = await panelCatalogoEstado(estado.cfg, token);
+    actualizar((e) => {
+      e.catalogo = c;
+    });
+  } catch (err) {
+    actualizar((e) => {
+      e.errorRed = String(err);
+    });
+  }
+}
+
+/** Guarda ruta/mapeo y opcionalmente importa («Configurar catálogo»). */
+export async function configurarCatalogo(
+  ruta: string | null,
+  mapeo: CatalogoColumnas | null,
+  forzar: boolean,
+  importar: boolean,
+): Promise<CatalogoImportacion | null> {
+  const token = estado.token;
+  if (!token) return null;
+  try {
+    const r = await panelCatalogoConfigurar(estado.cfg, token, ruta, mapeo, forzar, importar);
+    actualizar((e) => {
+      e.catalogo = r.estado;
+      e.catalogoImport = r;
+    });
+    return r;
+  } catch (err) {
+    actualizar((e) => {
+      e.catalogoImport = {
+        resultado: "rechazado",
+        motivo: String(err),
+        productos: 0, errores: 0, ignorados: 0, errores_fila: [],
+        encabezados: [], mapeo: null,
+        estado: estado.catalogo ?? {
+          ruta: null, archivo_sha: null, importado_en: null, actualizado_en: null,
+          productos: 0, errores: 0, ignorados: 0, mapeo: null, archivo: null, sha_archivo: null,
+        },
+      };
+    });
+    return null;
+  }
+}
+
+/** «Actualizar catálogo» manual. */
+export async function actualizarCatalogo(forzar = false): Promise<CatalogoImportacion | null> {
+  const token = estado.token;
+  if (!token) return null;
+  try {
+    const r = await panelCatalogoActualizar(estado.cfg, token, forzar);
+    actualizar((e) => {
+      e.catalogo = r.estado;
+      e.catalogoImport = r;
+    });
+    return r;
+  } catch (err) {
+    actualizar((e) => {
+      e.catalogoImport = {
+        resultado: "rechazado",
+        motivo: String(err),
+        productos: 0, errores: 0, ignorados: 0, errores_fila: [],
+        encabezados: [], mapeo: null,
+        estado: estado.catalogo ?? {
+          ruta: null, archivo_sha: null, importado_en: null, actualizado_en: null,
+          productos: 0, errores: 0, ignorados: 0, mapeo: null, archivo: null, sha_archivo: null,
+        },
+      };
+    });
+    return null;
+  }
+}
+
+/** Descarga la plantilla XLSX en la ruta indicada (en la PC del panel). */
+export async function descargarPlantilla(rutaDestino: string): Promise<string | null> {
+  const token = estado.token;
+  if (!token) return null;
+  try {
+    return await panelCatalogoPlantilla(estado.cfg, token, rutaDestino);
+  } catch (err) {
+    actualizar((e) => {
+      e.errorCuenta = String(err);
+    });
+    return null;
+  }
+}
+
+/** Escanea un código en la sesión abierta en el panel lateral. */
+export async function escanearCodigo(codigo: string): Promise<EscanearResp | null> {
+  const token = estado.token;
+  const abierta = estado.cuentaAbierta;
+  if (!token || !abierta) return null;
+  const limpio = codigo.trim();
+  if (!limpio) return null;
+  try {
+    const r = await panelEscanear(estado.cfg, token, abierta.sesionId, limpio, nuevaClaveConsumo("scan"));
+    actualizar((e) => {
+      e.cuenta = r.cuenta;
+      e.cuentasPorSesion = { ...e.cuentasPorSesion, [abierta.sesionId]: r.cuenta };
+      e.ultimoEscaneo = r;
+      e.errorCuenta = r.encontrado ? null : (r.aviso ?? "Producto no encontrado");
+    });
+    await refrescarCuentaAbierta();
+    return r;
+  } catch (err) {
+    actualizar((e) => {
+      e.errorCuenta = String(err);
+    });
+    return null;
+  }
+}
+
+/** Búsqueda manual por código o descripción (cuando el código no existe). */
+export async function buscarEnCatalogo(consulta: string) {
+  const token = estado.token;
+  if (!token) return;
+  try {
+    const res = await panelCatalogoBuscar(estado.cfg, token, consulta, 20);
+    actualizar((e) => {
+      e.busquedaCatalogo = { consulta, resultados: res };
+    });
+  } catch (err) {
+    actualizar((e) => {
+      e.errorCuenta = String(err);
+    });
+  }
+}
+
+/** Limpia el resultado del último escaneo (para ocultar el overlay). */
+export function limpiarEscaneo() {
+  actualizar((e) => {
+    e.ultimoEscaneo = null;
+    e.busquedaCatalogo = null;
+  });
 }

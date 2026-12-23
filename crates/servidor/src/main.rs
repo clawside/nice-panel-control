@@ -22,6 +22,10 @@ struct Opts {
     tls_cert: Option<PathBuf>,
     tls_key: Option<PathBuf>,
     dev_insecure: bool,
+    /// Ruta del `catalogo.xlsx` (opcional; por defecto junto a la BD).
+    catalogo: Option<PathBuf>,
+    /// Intervalo del sondeo de cambios del catálogo (segundos; 0 = apagado).
+    catalogo_sondeo_seg: u64,
 }
 
 fn parsear() -> Result<Opts, String> {
@@ -32,6 +36,8 @@ fn parsear() -> Result<Opts, String> {
         tls_cert: None,
         tls_key: None,
         dev_insecure: false,
+        catalogo: None,
+        catalogo_sondeo_seg: 10,
     };
     let mut i = 0;
     while i < args.len() {
@@ -53,12 +59,26 @@ fn parsear() -> Result<Opts, String> {
                 o.tls_key = Some(PathBuf::from(args.get(i).ok_or("falta valor para --tls-key")?));
             }
             "--dev-insecure" => o.dev_insecure = true,
+            "--catalogo" => {
+                i += 1;
+                o.catalogo = Some(PathBuf::from(args.get(i).ok_or("falta valor para --catalogo")?));
+            }
+            "--catalogo-sondeo-seg" => {
+                i += 1;
+                o.catalogo_sondeo_seg = args
+                    .get(i)
+                    .ok_or("falta valor para --catalogo-sondeo-seg")?
+                    .parse()
+                    .map_err(|_| "valor inválido para --catalogo-sondeo-seg".to_string())?;
+            }
             "--help" | "-h" => {
                 println!(
                     "ciber-servidor {SERVIDOR_VERSION}\n\
                      --db RUTA (por defecto nice-panel.db)\n\
                      --listen IP:PUERTO (por defecto 0.0.0.0:8787)\n\
                      --tls-cert / --tls-key (por defecto autofirmado)\n\
+                     --catalogo RUTA (catalogo.xlsx; por defecto junto a la BD)\n\
+                     --catalogo-sondeo-seg N (cada cuántos segundos revisar el archivo)\n\
                      --dev-insecure (HTTP plano; solo localhost)"
                 );
                 std::process::exit(0);
@@ -108,6 +128,49 @@ fn main() {
         }
     }
 
+    // Catálogo (fase 7): ruta configurada por --catalogo (se guarda en config)
+    // y plantilla de ejemplo junto a la BD si no existe ni hay ninguno.
+    if let Some(ruta_cat) = &opts.catalogo {
+        let r = ruta_cat.display().to_string();
+        let _ = conn.execute(
+            "INSERT INTO config (clave, valor) VALUES ('catalogo.ruta', ?1)
+             ON CONFLICT(clave) DO UPDATE SET valor = excluded.valor",
+            rusqlite::params![r],
+        );
+    }
+    let ruta_cat_ef = ciber_servidor::catalogo::ruta_efectiva(&conn);
+    if let Some(p) = &ruta_cat_ef {
+        if !p.exists() {
+            if let Ok(bytes) = ciber_servidor::catalogo::generar_plantilla() {
+                if std::fs::write(p, bytes).is_ok() {
+                    eprintln!("catalogo: plantilla de ejemplo creada en {}", p.display());
+                }
+            }
+        }
+    }
+    // Primera importación si hay archivo (no fatal si falla).
+    if let Some(p) = &ruta_cat_ef {
+        if p.exists() {
+            let r = ciber_servidor::catalogo::actualizar_catalogo(&conn, Some(p), None, "servidor", true);
+            match &r.resultado {
+                ciber_servidor::catalogo::ResultadoImport::Importado { productos, errores, .. } => {
+                    eprintln!(
+                        "catalogo: importados {productos} productos ({errores} filas con problemas) desde {}",
+                        p.display()
+                    );
+                }
+                ciber_servidor::catalogo::ResultadoImport::SinCambios { productos, .. } => {
+                    eprintln!("catalogo: {productos} productos ya importados");
+                }
+                ciber_servidor::catalogo::ResultadoImport::Rechazado { motivo, .. } => {
+                    eprintln!("catalogo: no se importó ({}): {motivo}", p.display());
+                }
+            }
+        } else {
+            eprintln!("catalogo: no existe {} (se puede configurar luego)", p.display());
+        }
+    }
+
     let estado = Arc::new(AppState {
         db: Mutex::new(conn),
         reloj: Mutex::new(ciber_servidor::db::RelojSesiones::default()),
@@ -142,6 +205,33 @@ fn main() {
             let _ = ciber_servidor::db::marcar_interrumpidas_sin_latido(&conn, ahora);
         }
     });
+
+    // Sondeo del catálogo: si el archivo cambió (se reemplazó), lo importa de
+    // forma atómica tras validarlo. Si está dañado o bloqueado, conserva el
+    // último catálogo válido y lo registra en el log.
+    if opts.catalogo_sondeo_seg > 0 {
+        let estado_cat = estado.clone();
+        let seg = opts.catalogo_sondeo_seg;
+        rt.spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(seg.max(1)));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                let Ok(conn) = estado_cat.db.lock() else { continue };
+                if let Some(r) = ciber_servidor::catalogo::reimportar_si_cambio(&conn) {
+                    match &r.resultado {
+                        ciber_servidor::catalogo::ResultadoImport::Importado { productos, errores, .. } => {
+                            eprintln!("catalogo: archivo cambiado → {productos} productos ({errores} con problemas)");
+                        }
+                        ciber_servidor::catalogo::ResultadoImport::SinCambios { .. } => {}
+                        ciber_servidor::catalogo::ResultadoImport::Rechazado { motivo, .. } => {
+                            eprintln!("catalogo: archivo nuevo rechazado: {motivo}");
+                        }
+                    }
+                }
+            }
+        });
+    }
 
     // rustls en este crate no tiene un único proveedor por defecto: fijar ring.
     #[allow(deprecated)] // proveedor estándar; el aviso de PQ es informativo

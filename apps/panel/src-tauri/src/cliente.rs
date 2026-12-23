@@ -6,10 +6,11 @@
 //! vive aparte en el frontend y nunca mezcla datos con este cliente.
 
 use ciber_protocolo::{
-    AgregarConsumoReq, CambiarTarifaReq, CambioConsumo, CorregirConsumoReq, CuentaHistorial,
-    CuentaResp, CuentaSesion, EstadoResp, FinalizarSesionReq, FinalizarSesionResp,
-    IniciarSesionReq, IniciarSesionResp, LoginReq, LoginResp, MarcarPagadoReq, RegistrarPagoReq,
-    RevertirPagoReq, SaludResp, SesionHistorial, TarifaDto,
+    AgregarConsumoReq, CambiarTarifaReq, CambioConsumo, CatalogoColumnas, CatalogoEstado,
+    CatalogoImportacion, CatalogoProducto, ConfigCatalogoReq, CorregirConsumoReq, CuentaHistorial,
+    CuentaResp, CuentaSesion, EscanearReq, EscanearResp, EstadoResp, FinalizarSesionReq,
+    FinalizarSesionResp, IniciarSesionReq, IniciarSesionResp, LoginReq, LoginResp, MarcarPagadoReq,
+    RegistrarPagoReq, RevertirPagoReq, SaludResp, SesionHistorial, TarifaDto,
 };
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, CryptoProvider};
@@ -488,6 +489,111 @@ fn codificar(s: &str) -> String {
             }
         })
         .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Catálogo XLSX y escaneo de códigos (fase 7). El servidor de la PC principal
+// es el único que lee el Excel; aquí solo se habla por la API LAN.
+// ---------------------------------------------------------------------------
+
+/// Estado del catálogo importado (fecha, cantidad, errores, archivo).
+pub async fn catalogo_estado(cfg: &ConfigPanel, token: &str) -> Result<CatalogoEstado, String> {
+    let cli = construir_cliente(cfg)?;
+    get_json(&cli, token, &url(cfg, "/api/v1/catalogo")).await
+}
+
+/// Guarda ruta/mapeo y (si `importar`) importa el archivo. Solo admin.
+pub async fn catalogo_configurar(
+    cfg: &ConfigPanel,
+    token: &str,
+    ruta: Option<String>,
+    mapeo: Option<CatalogoColumnas>,
+    forzar: bool,
+    importar: bool,
+) -> Result<CatalogoImportacion, String> {
+    let cli = construir_cliente(cfg)?;
+    post_json(
+        &cli,
+        Some(token),
+        &url(cfg, "/api/v1/catalogo"),
+        &ConfigCatalogoReq { ruta, mapeo, forzar, importar },
+    )
+    .await
+}
+
+/// «Actualizar catálogo» manual (reimporta si el archivo cambió; `forzar`
+/// reimporta aunque no haya cambiado).
+pub async fn catalogo_actualizar(
+    cfg: &ConfigPanel,
+    token: &str,
+    forzar: bool,
+) -> Result<CatalogoImportacion, String> {
+    let cli = construir_cliente(cfg)?;
+    post_json::<serde_json::Value, CatalogoImportacion>(
+        &cli,
+        Some(token),
+        &url(cfg, &format!("/api/v1/catalogo/actualizar?forzar={}", if forzar { 1 } else { 0 })),
+        &serde_json::json!({}),
+    )
+    .await
+}
+
+/// Descarga la plantilla XLSX (bytes) para guardarla en disco.
+pub async fn catalogo_plantilla(cfg: &ConfigPanel, token: &str) -> Result<Vec<u8>, String> {
+    let cli = construir_cliente(cfg)?;
+    let r = cli
+        .get(url(cfg, "/api/v1/catalogo/plantilla"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    let st = r.status();
+    let bytes = r.bytes().await.map_err(|e| e.to_string())?;
+    if !st.is_success() {
+        let t = String::from_utf8_lossy(&bytes).to_string();
+        return Err(error_de_respuesta(st, &t));
+    }
+    Ok(bytes.to_vec())
+}
+
+/// Búsqueda manual por código o descripción (cuando «Producto no encontrado»).
+pub async fn catalogo_buscar(
+    cfg: &ConfigPanel,
+    token: &str,
+    consulta: &str,
+    limite: usize,
+) -> Result<Vec<CatalogoProducto>, String> {
+    let cli = construir_cliente(cfg)?;
+    get_json(
+        &cli,
+        token,
+        &url(
+            cfg,
+            &format!("/api/v1/catalogo/buscar?q={}&limite={limite}", codificar(consulta)),
+        ),
+    )
+    .await
+}
+
+/// Escanea un código en la sesión (búsqueda exacta + alta/incremento).
+pub async fn escanear(
+    cfg: &ConfigPanel,
+    token: &str,
+    sesion_id: &str,
+    codigo: &str,
+    idempotency_key: &str,
+) -> Result<EscanearResp, String> {
+    let cli = construir_cliente(cfg)?;
+    post_json(
+        &cli,
+        Some(token),
+        &url(cfg, &format!("/api/v1/cuentas/{}/escanear", codificar(sesion_id))),
+        &EscanearReq {
+            codigo: codigo.to_string(),
+            idempotency_key: idempotency_key.to_string(),
+        },
+    )
+    .await
 }
 
 #[cfg(test)]

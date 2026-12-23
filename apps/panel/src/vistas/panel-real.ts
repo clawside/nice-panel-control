@@ -279,6 +279,8 @@ export function crearVistaPanelReal(e: EstadoReal, confirmando: string | null): 
                     pcNombre:
                       pcs.find((p) => p.id === e.cuentaAbierta?.pcId)?.nombre ?? e.cuentaAbierta.pcId,
                     editando: e.cuentaEditando,
+                    ultimoEscaneo: e.ultimoEscaneo,
+                    busqueda: e.busquedaCatalogo,
                   },
                   e.cuenta?.estado_sesion === "cerrada" ||
                     e.cuenta?.estado_sesion === "reconciliada" ||
@@ -382,6 +384,12 @@ export function crearVistaPanelReal(e: EstadoReal, confirmando: string | null): 
     raiz.addEventListener("click", alClic);
     manejadores.push(() => raiz.removeEventListener("click", alClic));
 
+    // Foco automático en «Escanear código» al abrir (o reabrir) el panel lateral.
+    const escInput = raiz.querySelector<HTMLInputElement>("[data-escaner-input]");
+    if (escInput && document.activeElement !== escInput) {
+      escInput.focus();
+    }
+
     // Panel lateral de cuenta (se re-monta cada vez que se vuelve a pintar).
     const panel = raiz.querySelector<HTMLElement>("[data-cuenta-panel]");
     if (panel) {
@@ -394,6 +402,28 @@ export function crearVistaPanelReal(e: EstadoReal, confirmando: string | null): 
         },
         alCancelarEdicion: () => {
           void import("../lib/real").then((m) => m.editarConsumo(null));
+        },
+        alEscanear: async (codigo) => {
+          const m = await import("../lib/real");
+          const r = await m.escanearCodigo(codigo);
+          if (!r) return;
+          if (r.encontrado) {
+            toast(r.incrementado ? `+1 ${r.producto?.descripcion ?? ""}` : `Agregado: ${r.producto?.descripcion ?? ""} (${formatearBs(r.producto?.precio_ves ?? 0)})`);
+          } else {
+            toast("Producto no encontrado", "info");
+            // Búsqueda manual con lo escaneado como consulta.
+            void m.buscarEnCatalogo(codigo);
+          }
+        },
+        alBuscarCatalogo: async (consulta) => {
+          if (!consulta) return;
+          const m = await import("../lib/real");
+          await m.buscarEnCatalogo(consulta);
+        },
+        alAgregarCodigo: async (codigo) => {
+          const m = await import("../lib/real");
+          const r = await m.escanearCodigo(codigo);
+          if (r?.encontrado) toast(`Agregado: ${r.producto?.descripcion ?? ""}`);
         },
         alAgregar: async (nombre, cantidad, precio) => {
           const m = await import("../lib/real");

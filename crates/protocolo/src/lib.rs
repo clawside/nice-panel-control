@@ -315,6 +315,9 @@ pub enum EstadoConsumo {
 pub struct Consumo {
     pub id: String,
     pub sesion_id: String,
+    /// Código de catálogo si se agregó por escaneo (None = agregado a mano).
+    #[serde(default)]
+    pub codigo: Option<String>,
     pub nombre: String,
     pub cantidad: u32,
     pub precio_unitario_ves: u32,
@@ -466,3 +469,123 @@ pub struct CuentaHistorial {
     pub productos_vigentes: u32,
     pub estado_sesion: EstadoSesion,
 }
+
+// ===========================================================================
+// Catálogo de productos y escaneo de códigos de barras (fase 7)
+// ===========================================================================
+//
+// - Código de barras como TEXTO (conserva ceros iniciales, p. ej. "000101").
+// - Precio en Bs. enteros.
+// - El precio del catálogo sólo se usa al crear la línea; cada consumo
+//   conserva el precio con el que se agregó aunque el catálogo cambie después.
+
+/// Producto del catálogo local.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CatalogoProducto {
+    pub codigo: String,
+    pub descripcion: String,
+    pub precio_ves: u32,
+}
+
+/// Mapeo de columnas del XLSX (índices 0-based).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct CatalogoColumnas {
+    pub codigo: usize,
+    pub descripcion: usize,
+    pub precio: usize,
+}
+
+/// Error de una fila del catálogo (se informa; la fila se omite).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ErrorCatalogo {
+    pub fila: u32,
+    pub codigo: String,
+    pub motivo: String,
+}
+
+/// Estado del catálogo importado.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CatalogoEstado {
+    /// Ruta configurada (o la efectiva junto a la BD).
+    pub ruta: Option<String>,
+    pub archivo_sha: Option<String>,
+    pub importado_en: Option<DateTime<Utc>>,
+    pub actualizado_en: Option<DateTime<Utc>>,
+    pub productos: u32,
+    pub errores: u32,
+    pub ignorados: u32,
+    pub mapeo: Option<CatalogoColumnas>,
+    /// Estado del archivo en disco al consultar (si existe).
+    pub archivo: Option<ArchivoCatalogo>,
+    pub sha_archivo: Option<String>,
+}
+
+/// Metadatos del archivo en disco.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArchivoCatalogo {
+    pub existe: bool,
+    pub tamano_bytes: u64,
+    pub modificado_en: Option<DateTime<Utc>>,
+    pub ruta: Option<String>,
+}
+
+/// Respuesta completa de importación / actualización.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CatalogoImportacion {
+    /// "importado" | "sin_cambios" | "rechazado"
+    pub resultado: String,
+    pub motivo: Option<String>,
+    pub productos: u32,
+    pub errores: u32,
+    pub ignorados: u32,
+    pub errores_fila: Vec<ErrorCatalogo>,
+    pub encabezados: Vec<String>,
+    pub mapeo: Option<CatalogoColumnas>,
+    pub estado: CatalogoEstado,
+}
+
+/// Petición para configurar ruta/mapeo e importar.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ConfigCatalogoReq {
+    /// Ruta del archivo (`catalogo.xlsx`). Vacío = la de por defecto.
+    #[serde(default)]
+    pub ruta: Option<String>,
+    #[serde(default)]
+    pub mapeo: Option<CatalogoColumnas>,
+    /// Si es true, reimporta aunque el archivo no haya cambiado.
+    #[serde(default)]
+    pub forzar: bool,
+    /// Si es true, importa desde `ruta` justo después de guardarla.
+    #[serde(default)]
+    pub importar: bool,
+}
+
+/// Petición para escanear un código en una sesión.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EscanearReq {
+    /// Código leído por el lector (texto exacto).
+    pub codigo: String,
+    /// Clave de idempotencia del escaneo (cada escaneo real = clave nueva;
+    /// el reintento de red reusa la clave y no duplica).
+    pub idempotency_key: String,
+}
+
+/// Resultado de escanear un código.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EscanearResp {
+    /// `true` si el código existe en el catálogo y se agregó/incrementó.
+    pub encontrado: bool,
+    pub producto: Option<CatalogoProducto>,
+    /// Cuenta actualizada (si la había).
+    pub cuenta: CuentaSesion,
+    /// `true` si era un reintento repetido (no se tocó la cuenta).
+    pub repetida: bool,
+    /// `true` si incrementó una línea existente (mismo precio) en lugar de
+    /// crear una nueva.
+    pub incrementado: bool,
+    /// Aviso corto para mostrar al operador (p. ej. "Producto no encontrado").
+    pub aviso: Option<String>,
+}
+
+/// Alias histórico: la respuesta de escanear también se usa en `catalogo.rs`.
+pub type CatalogoRespuesta = EscanearResp;
