@@ -84,6 +84,7 @@ async fn un_heartbeat(cli: &reqwest::Client, cfg: &ConfigAgente) -> Result<Heart
         pc_id: cfg.pc_id.clone(),
         version: env!("CARGO_PKG_VERSION").to_string(),
         sesion_local: None,
+        ui_activa: None,
     };
     let resp = cli
         .post(&url)

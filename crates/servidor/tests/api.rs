@@ -304,6 +304,7 @@ async fn heartbeat_y_permisos_de_agente() {
         pc_id: "PC-01".into(),
         version: "0.1".into(),
         sesion_local: None,
+        ui_activa: None,
     })
     .unwrap();
     let (st, v) = enviar(
@@ -322,6 +323,7 @@ async fn heartbeat_y_permisos_de_agente() {
         pc_id: "PC-02".into(),
         version: "0.1".into(),
         sesion_local: None,
+        ui_activa: None,
     })
     .unwrap();
     let (st2, _) = enviar(
@@ -408,6 +410,7 @@ async fn tiempo_acreditado_por_reloj_del_servidor() {
         pc_id: "PC-01".into(),
         version: "0.1".into(),
         sesion_local: None,
+        ui_activa: None,
     })
     .unwrap();
     let (st, _) = enviar(
@@ -489,6 +492,7 @@ async fn acreditacion_ignora_pc_sin_latido() {
         pc_id: "PC-01".into(),
         version: "0.1".into(),
         sesion_local: None,
+        ui_activa: None,
     })
     .unwrap();
     let _ = enviar(
@@ -558,7 +562,7 @@ async fn enrolar_agente() {
     assert_ne!(tok_agente, token);
 
     // El token de agente sirve para heartbeat de su PC y no como admin.
-    let hb = serde_json::to_value(HeartbeatAgente { pc_id: "PC-02".into(), version: "0.1".into(), sesion_local: None }).unwrap();
+    let hb = serde_json::to_value(HeartbeatAgente { pc_id: "PC-02".into(), version: "0.1".into(), sesion_local: None, ui_activa: None }).unwrap();
     let (st, _) = enviar(&app, "POST", "/api/v1/agente/heartbeat", Some(&tok_agente), Some(hb)).await;
     assert_eq!(st, StatusCode::OK);
     let (st, _) = enviar(&app, "GET", "/api/v1/estado", Some(&tok_agente), None).await;
@@ -569,7 +573,7 @@ async fn enrolar_agente() {
     assert_eq!(st, StatusCode::OK);
     let tok2 = v["token"].as_str().unwrap().to_string();
     assert_ne!(tok2, tok_agente);
-    let hb2 = serde_json::to_value(HeartbeatAgente { pc_id: "PC-02".into(), version: "0.1".into(), sesion_local: None }).unwrap();
+    let hb2 = serde_json::to_value(HeartbeatAgente { pc_id: "PC-02".into(), version: "0.1".into(), sesion_local: None, ui_activa: None }).unwrap();
     let (st, _) = enviar(&app, "POST", "/api/v1/agente/heartbeat", Some(&tok_agente), Some(hb2.clone())).await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
     let (st, _) = enviar(&app, "POST", "/api/v1/agente/heartbeat", Some(&tok2), Some(hb2)).await;

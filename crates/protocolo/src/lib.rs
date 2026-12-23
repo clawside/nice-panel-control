@@ -166,6 +166,12 @@ pub struct HeartbeatAgente {
     pub version: String,
     /// Estado local que el agente cree tener (solo informativo).
     pub sesion_local: Option<String>,
+    /// FASE 9: ¿hay interfaz de puesto activa en la sesión interactiva?
+    /// `None` (agentes antiguos/consola) = no informado; `Some(false)` = la
+    /// interfaz se cerró o no hay sesión de usuario: el servidor reconcilia
+    /// marcando la sesión activa como interrumpida.
+    #[serde(default)]
+    pub ui_activa: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

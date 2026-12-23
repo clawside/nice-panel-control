@@ -350,7 +350,7 @@ async fn heartbeat(
         ));
     }
     let version = sanitizar(req.version.trim(), 32);
-    match db::heartbeat_agente(&conn, &req.pc_id, &version, Utc::now()) {
+    match db::heartbeat_agente(&conn, &req.pc_id, &version, Utc::now(), req.ui_activa) {
         Ok((sesion, instruccion)) => Json(HeartbeatResp { sesion_activa: sesion, instruccion }).into_response(),
         Err(e) => respuesta_error(e),
     }

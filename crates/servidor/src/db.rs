@@ -1067,6 +1067,7 @@ pub fn heartbeat_agente(
     pc_id: &str,
     _version: &str,
     ahora: DateTime<Utc>,
+    ui_activa: Option<bool>,
 ) -> Result<(Option<SesionResumen>, InstruccionAgente)> {
     let existe: Option<i64> = conn
         .query_row("SELECT 1 FROM pcs WHERE id = ?1", params![pc_id], |r| r.get(0))
@@ -1078,6 +1079,17 @@ pub fn heartbeat_agente(
         "UPDATE pcs SET ultimo_latido = ?2 WHERE id = ?1",
         params![pc_id, ts_a_texto(&ahora)],
     )?;
+    // FASE 9: si el servicio reporta que NO hay interfaz de puesto activa en la
+    // sesión interactiva (interfaz cerrada, cierre de sesión de Windows), la
+    // sesión activa se marca interrumpida para que el panel la reconcilie sin
+    // seguir facturando tiempo.
+    if ui_activa == Some(false) {
+        conn.execute(
+            "UPDATE sesiones SET estado = 'interrumpida', actualizado_en = ?2
+             WHERE pc_id = ?1 AND estado = 'activa'",
+            params![pc_id, ts_a_texto(&ahora)],
+        )?;
+    }
     let sesion = sesion_abierta(conn, pc_id)?;
     // Política del cibercafé (opción A): sin sesión activa el cliente queda
     // BLOQUEADO (ventana de bloqueo en su PC). Con sesión activa se desbloquea;
@@ -1211,7 +1223,7 @@ mod tests {
         let pcs = listar_pcs(&c, ahora).unwrap();
         assert!(pcs.iter().all(|p| p.estado == EstadoPc::Desconectada));
         // Latido reciente → Disponible.
-        heartbeat_agente(&c, "PC-01", "0.1", ahora).unwrap();
+        heartbeat_agente(&c, "PC-01", "0.1", ahora, None).unwrap();
         let p1 = listar_pcs(&c, ahora).unwrap().into_iter().find(|p| p.id == "PC-01").unwrap();
         assert_eq!(p1.estado, EstadoPc::Disponible);
         // Con sesión → EnUso.
@@ -1229,7 +1241,7 @@ mod tests {
     fn barrido_marca_interrumpidas_sin_latido() {
         let c = conn();
         let ahora = Utc::now();
-        heartbeat_agente(&c, "PC-01", "0.1", ahora).unwrap();
+        heartbeat_agente(&c, "PC-01", "0.1", ahora, None).unwrap();
         iniciar_sesion(&c, "PC-01", "admin", "k1", ahora).unwrap();
         // PC deja de latir.
         let viejo = ahora - chrono::Duration::seconds(LATIDO_MAX_SEG + 10);
@@ -1263,13 +1275,36 @@ mod tests {
     fn heartbeat_devuelve_instruccion() {
         let c = conn();
         let ahora = Utc::now();
-        let (s, i) = heartbeat_agente(&c, "PC-01", "0.1", ahora).unwrap();
+        let (s, i) = heartbeat_agente(&c, "PC-01", "0.1", ahora, None).unwrap();
         assert!(s.is_none());
         assert_eq!(i, InstruccionAgente::Bloquear);
         iniciar_sesion(&c, "PC-01", "admin", "k1", ahora).unwrap();
-        let (s, i) = heartbeat_agente(&c, "PC-01", "0.1", ahora).unwrap();
+        let (s, i) = heartbeat_agente(&c, "PC-01", "0.1", ahora, None).unwrap();
         assert!(s.is_some());
         assert_eq!(i, InstruccionAgente::Desbloquear);
+    }
+
+    #[test]
+    fn heartbeat_sin_ui_marca_interrumpida_y_no_sigue_facturando() {
+        let c = conn();
+        let ahora = Utc::now();
+        heartbeat_agente(&c, "PC-01", "0.1", ahora, Some(true)).unwrap();
+        iniciar_sesion(&c, "PC-01", "admin", "k1", ahora).unwrap();
+        // Con interfaz activa la sesión sigue activa → Desbloquear.
+        let (s, i) = heartbeat_agente(&c, "PC-01", "0.1", ahora, Some(true)).unwrap();
+        assert!(s.is_some());
+        assert_eq!(i, InstruccionAgente::Desbloquear);
+        // Sin interfaz (ventana cerrada / cierre de sesión) → interrumpida y bloqueo.
+        let (s, i) = heartbeat_agente(&c, "PC-01", "0.1", ahora, Some(false)).unwrap();
+        let s = s.expect("sesión abierta");
+        assert!(s.interrumpida);
+        assert_eq!(i, InstruccionAgente::Bloquear);
+        let p1 = listar_pcs(&c, ahora).unwrap().into_iter().find(|p| p.id == "PC-01").unwrap();
+        assert_eq!(p1.estado, EstadoPc::Interrumpida);
+        // Al volver la interfaz NO se desbloquea sola: sigue interrumpida hasta reconciliar.
+        let (s, i) = heartbeat_agente(&c, "PC-01", "0.1", ahora, Some(true)).unwrap();
+        assert!(s.unwrap().interrumpida);
+        assert_eq!(i, InstruccionAgente::Bloquear);
     }
 
     #[test]
