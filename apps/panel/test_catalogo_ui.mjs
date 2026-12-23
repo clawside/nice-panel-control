@@ -79,7 +79,7 @@ const chrome = spawn(
     "--disable-dev-shm-usage",
     `--remote-debugging-port=${CDP_PORT}`,
     `--user-data-dir=${dataDir}`,
-    "--window-size=1440,900",
+    "--window-size=1366,768",
     `http://127.0.0.1:${PORT}/`,
   ],
   { stdio: "ignore" },
@@ -124,6 +124,8 @@ const ev = async (expr) => {
 };
 await send("Runtime.enable");
 await send("Page.enable");
+// Viewport exacto 1366x768 (el "window-size" del headless recorta altura).
+await send("Emulation.setDeviceMetricsOverride", { width: 1366, height: 768, deviceScaleFactor: 1, mobile: false });
 
 async function shot(nombre) {
   const r = await send("Page.captureScreenshot", { format: "png", captureBeyondViewport: false });
@@ -198,6 +200,9 @@ await send("Page.addScriptToEvaluateOnNewDocument", { source: mockScript });
 await send("Page.reload", { ignoreCache: true });
 await sleep(1600);
 
+// Captura del login rediseñado (1366x768)
+await shot("captura-login.png");
+
 // Login por la UI
 await ev(`(() => {
   const p = document.querySelector('[data-campo="password"]');
@@ -223,6 +228,8 @@ await ev(`document.querySelector('[data-accion="iniciar-real"][data-pc="PC-01"]'
 await sleep(1200);
 t = await ev(`document.body.innerText`);
 console.log("PC-01 en uso:", t.includes("En uso"));
+console.log("panel 1366x768 sin scroll vertical:", await ev(`document.documentElement.scrollHeight <= window.innerHeight + 1`), await ev(`window.innerWidth + "x" + window.innerHeight`));
+await shot("captura-panel-claro.png");
 
 // Abrir Cuenta de consumo
 await ev(`document.querySelector('[data-accion="abrir-cuenta"][data-pc="PC-01"]')?.click()`);
