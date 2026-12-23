@@ -186,7 +186,7 @@ export function crearSplash(opts: SplashOpciones): void {
       window.setTimeout(terminar, 260 + qa);
     } catch (e) {
       const detalle = e instanceof Error ? e.message : String(e);
-      mostrarError(`<span style="display:block;margin-top:4px;color:#9a3412">Detalle: ${detalle}</span>`);
+      mostrarError(`<span style="display:block;margin-top:4px;color:var(--error-detalle)">Detalle: ${detalle}</span>`);
     }
   }
 

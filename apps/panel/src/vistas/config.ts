@@ -6,6 +6,8 @@ import type { EstadoApp } from "../lib/estado";
 import { actualizar, reiniciarDemo } from "../lib/estado";
 import { calcular, formatearBs } from "../lib/tarifa";
 import { icono } from "../lib/iconos";
+import { htmlSeccionTema } from "../lib/seccion-tema";
+import { setTema, type Tema } from "../lib/tema";
 import type { VistaPanel } from "./panel";
 
 const EJEMPLOS = [0, 15, 20, 21, 35, 36, 50, 51, 65, 66];
@@ -76,7 +78,9 @@ export function crearVistaConfig(estado: EstadoApp): VistaPanel {
         <div class="fila-botones">
           <button class="btn btn-peligro chico" data-accion="reiniciar">${icono("refrescar", 13)} Reiniciar datos de demo</button>
         </div>
-      </section>`;
+      </section>
+
+      ${htmlSeccionTema("tema-demo")}`;
   }
 
   function leerCampos(raiz: HTMLElement) {
@@ -95,6 +99,12 @@ export function crearVistaConfig(estado: EstadoApp): VistaPanel {
   }
 
   function montar(raiz: HTMLElement) {
+    const alCambioTema = (ev: Event) => {
+      const el = ev.target as HTMLElement | null;
+      if (!el || !(el instanceof HTMLInputElement) || !el.dataset.temaOpcion) return;
+      setTema(el.dataset.temaOpcion as Tema);
+    };
+    raiz.addEventListener("change", alCambioTema);
     const alClic = (ev: Event) => {
       const el = (ev.target as HTMLElement).closest("[data-accion]") as HTMLElement | null;
       if (!el) return;
@@ -110,7 +120,10 @@ export function crearVistaConfig(estado: EstadoApp): VistaPanel {
       }
     };
     raiz.addEventListener("click", alClic);
-    limpiar = () => raiz.removeEventListener("click", alClic);
+    limpiar = () => {
+      raiz.removeEventListener("click", alClic);
+      raiz.removeEventListener("change", alCambioTema);
+    };
   }
 
   function desmontar() {

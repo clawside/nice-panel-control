@@ -7,6 +7,8 @@ import { cambiarTarifaReal, refrescarHistorial, refrescarEstado } from "../lib/r
 import { formatearBs } from "../lib/tarifa";
 import { icono } from "../lib/iconos";
 import { toast } from "../lib/avisos";
+import { htmlSeccionTema } from "../lib/seccion-tema";
+import { setTema, type Tema } from "../lib/tema";
 import type { VistaReal } from "./panel-real";
 
 export function crearVistaConfigReal(e: EstadoReal): VistaReal {
@@ -55,6 +57,8 @@ export function crearVistaConfigReal(e: EstadoReal): VistaReal {
         </div>
       </section>
 
+      ${htmlSeccionTema("tema-real")}
+
       ${tarifaBlock}
 
       <section class="panel">
@@ -73,6 +77,16 @@ export function crearVistaConfigReal(e: EstadoReal): VistaReal {
   }
 
   function montar(raiz: HTMLElement) {
+    // Selector de tema (Claro / Oscuro / Sistema): aplica al instante y se
+    // persiste en localStorage; el CSS se resuelve con data-tema.
+    const alCambioTema = (ev: Event) => {
+      const el = ev.target as HTMLElement | null;
+      if (!el || !(el instanceof HTMLInputElement) || !el.dataset.temaOpcion) return;
+      setTema(el.dataset.temaOpcion as Tema);
+    };
+    raiz.addEventListener("change", alCambioTema);
+    manejadores.push(() => raiz.removeEventListener("change", alCambioTema));
+
     const alClic = async (ev: Event) => {
       const el = (ev.target as HTMLElement).closest("[data-accion]") as HTMLElement | null;
       if (!el) return;

@@ -2,6 +2,10 @@ import "./estilos/base.css";
 import "./estilos/app.css";
 import "./estilos/splash.css";
 
+// Tema (claro/oscuro/sistema) lo antes posible: antes de pintar el shell y el
+// splash, para que no haya destello blanco al arrancar en modo oscuro.
+import { aplicarTemaGuardado, suscribirTema, getTema, etiquetaTema } from "./lib/tema";
+aplicarTemaGuardado();
 import { ahoraSim, finalizarPC, getEstado, iniciarPC, navegar, suscribir, guardarDemo } from "./lib/estado";
 import { calcular, formatearBs } from "./lib/tarifa";
 import { icono } from "./lib/iconos";
@@ -179,12 +183,14 @@ function pintarCabecera() {
     pills = `
       <span class="pill">${icono("wifi", 13)} Servidor <b>· sin sesión</b></span>`;
   }
+  // Pill informativa del tema activo (claro / oscuro / sistema).
+  const temaPill = `<span class="pill pill-tema" title="Tema de la interfaz (se cambia en Configuración)">${icono("monitor", 13)} ${escapar(etiquetaTema(getTema()))}</span>`;
   cabecera.innerHTML = `
     <div>
       <h1>${t.titulo}</h1>
       <p>${t.sub}</p>
     </div>
-    <div class="cabecera-der">${pills}</div>`;
+    <div class="cabecera-der">${pills}${temaPill}</div>`;
 }
 
 function crearVista(): VistaActiva {
@@ -275,6 +281,10 @@ document.addEventListener("click", async (ev) => {
 
 suscribir(refrescar);
 suscribirReal(refrescar);
+
+// Cambios de tema: el CSS se aplica solo (data-tema); aquí solo se repinta la
+// cabecera para refrescar la pill del tema (y en "Sistema" el efectivo).
+suscribirTema(() => refrescar());
 
 // Primera pintura (la app queda lista DEBAJO del splash; no se bloquea).
 refrescar();

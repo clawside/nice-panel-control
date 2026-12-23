@@ -43,6 +43,144 @@ body {
   --radio-sm: 7px;
   --sombra: 0 1px 2px rgba(15, 23, 42, 0.04), 0 1px 3px rgba(15, 23, 42, 0.06);
   --sombra-media: 0 6px 20px rgba(15, 23, 42, 0.10), 0 2px 6px rgba(15, 23, 42, 0.05);
+
+  /* --- Tokens de tema (fase 7: claro / oscuro / sistema) ---------------
+     Todo color de componente sale de aquí. Los valores de abajo son el
+     tema CLARO; [data-tema="oscuro"] redefine los mismos nombres. */
+  --barra-fondo: #ffffff;
+  --barra-texto: #334155;
+  --nav-texto: #475569;
+  --tenue-fuerte: #475569;
+  --suave-mas: #64748b;
+  --apagado: #94a3b8;
+  --texto-apagado: #64748b;
+  --borde-sutil: #eef2f7;
+  --borde-anulado: #e5e7eb;
+  --superficie-anulada: #fafafa;
+  --superficie-pagada: #f5fcf8;
+  --texto-anulado: #4b5563;
+  --fondo-badge-anulado: #f3f4f6;
+  --borde-badge-anulado: #d1d5db;
+  /* Verdes de estado: pagado / saldada */
+  --verde-superficie: #ecfaf1;
+  --verde-borde-suave: #bfe3cf;
+  --verde-texto: #16653a;
+  /* Ámbar de estado: pendiente / saldo */
+  --pendiente-superficie: #fff7e6;
+  --pendiente-borde: #f3d9a7;
+  --pendiente-texto: #8a5a00;
+  --amber-fuerte: #92400e;
+  --error-texto: #7f1d1d;
+  --error-detalle: #9a3412;
+  /* Estados de PC */
+  --disponible-punto: #22c55e;
+  --desconectada-fondo: #e2e8f0;
+  --desconectada-texto: #475569;
+  --desconectada-punto: #94a3b8;
+  --estado-interrumpida-fondo: #fef3c7;
+  --estado-interrumpida-texto: #92400e;
+  --estado-interrumpida-borde: #fcd34d;
+  /* Toast */
+  --toast-fondo: #0f1b33;
+  --toast-texto: #e2e8f0;
+  --toast-ok: #22c55e;
+  --toast-info: #60a5fa;
+  /* Velos de modal / panel lateral */
+  --velo: rgba(15, 23, 42, 0.42);
+  --velo-lateral: rgba(15, 23, 42, 0.35);
+  --sombra-lateral: -12px 0 40px rgba(15, 23, 42, 0.18);
+  /* Fondo del splash */
+  --splash-fondo: #f1f4f9;
+  --splash-tarjeta: #ffffff;
+  --splash-progreso: #e8edf5;
+  --splash-luz-naranja: rgba(249, 115, 22, 0.08);
+  --splash-luz-azul: rgba(29, 78, 216, 0.08);
+  --splash-sombra: 0 18px 50px rgba(15, 23, 42, 0.14), 0 2px 8px rgba(15, 23, 42, 0.06);
+  --splash-logo-sombra: drop-shadow(0 6px 14px rgba(29, 78, 216, 0.18));
+  --texto-sobre-acento: #ffffff;
+  --btn-peligro-fondo: #ffffff;
+}
+
+/* --- Tema OSCURO: carbón moderno, no inversión simple -------------------- */
+[data-tema="oscuro"] {
+  --fondo: #111827;
+  --fondo-panel: #1f2937;
+  --fondo-sutil: #111827;
+  --borde: #374151;
+  --borde-fuerte: #4b5563;
+  --texto: #f3f4f6;
+  --texto-suave: #9ca3af;
+  --texto-tenue: #9ca3af;
+  /* Azul de marca ajustado para contraste sobre carbón */
+  --azul: #60a5fa;
+  --azul-oscuro: #93c5fd;
+  --azul-claro: #1e3a5f;
+  --azul-borde: #2563eb;
+  /* Naranja corporativo más luminoso */
+  --naranja: #fb923c;
+  --naranja-oscuro: #fdba74;
+  --naranja-claro: #3b2412;
+  --naranja-borde: #9a3412;
+  --verde: #4ade80;
+  --verde-claro: #143a26;
+  --verde-borde: #166534;
+  --ambar: #fbbf24;
+  --ambar-claro: #3b2a0a;
+  --ambar-borde: #92400e;
+  --rojo: #f87171;
+  --rojo-claro: #3b1010;
+  --rojo-borde: #7f1d1d;
+  --gris-claro: #1f2937;
+  --gris-borde: #4b5563;
+  --sombra: 0 1px 2px rgba(0, 0, 0, 0.35), 0 1px 3px rgba(0, 0, 0, 0.25);
+  --sombra-media: 0 6px 20px rgba(0, 0, 0, 0.45), 0 2px 6px rgba(0, 0, 0, 0.3);
+
+  --barra-fondo: #1a2332;
+  --barra-texto: #d1d5db;
+  --nav-texto: #cbd5e1;
+  --tenue-fuerte: #9ca3af;
+  --suave-mas: #9ca3af;
+  --apagado: #6b7280;
+  --texto-apagado: #6b7280;
+  --borde-sutil: #2a3441;
+  --borde-anulado: #374151;
+  --superficie-anulada: #1b2534;
+  --superficie-pagada: #14281c;
+  --texto-anulado: #9ca3af;
+  --fondo-badge-anulado: #374151;
+  --borde-badge-anulado: #4b5563;
+  --verde-superficie: #143a26;
+  --verde-borde-suave: #166534;
+  --verde-texto: #4ade80;
+  --pendiente-superficie: #3b2a0a;
+  --pendiente-borde: #92400e;
+  --pendiente-texto: #fbbf24;
+  --amber-fuerte: #fcd34d;
+  --error-texto: #fca5a5;
+  --error-detalle: #fdba74;
+  --disponible-punto: #4ade80;
+  --desconectada-fondo: #374151;
+  --desconectada-texto: #9ca3af;
+  --desconectada-punto: #6b7280;
+  --estado-interrumpida-fondo: #3b2a0a;
+  --estado-interrumpida-texto: #fbbf24;
+  --estado-interrumpida-borde: #92400e;
+  --toast-fondo: #0b1220;
+  --toast-texto: #e2e8f0;
+  --toast-ok: #4ade80;
+  --toast-info: #60a5fa;
+  --velo: rgba(0, 0, 0, 0.6);
+  --velo-lateral: rgba(0, 0, 0, 0.55);
+  --sombra-lateral: -12px 0 40px rgba(0, 0, 0, 0.5);
+  --splash-fondo: #0b1220;
+  --splash-tarjeta: #1f2937;
+  --splash-progreso: #374151;
+  --splash-luz-naranja: rgba(251, 146, 60, 0.10);
+  --splash-luz-azul: rgba(96, 165, 250, 0.10);
+  --splash-sombra: 0 18px 50px rgba(0, 0, 0, 0.55), 0 2px 8px rgba(0, 0, 0, 0.4);
+  --splash-logo-sombra: drop-shadow(0 0 18px rgba(96, 165, 250, 0.25));
+  --texto-sobre-acento: #0b1220;
+  --btn-peligro-fondo: #1f2937;
 }
 
 * { box-sizing: border-box; }
