@@ -248,8 +248,6 @@ export function montarPanelCuenta(
     const consumoId = el.dataset.consumo ?? null;
     if (accion === "cerrar") return acciones.alCerrar();
     if (accion === "cancelar-edicion") return acciones.alCancelarEdicion?.();
-    if (!consumoId) return;
-    if (accion === "editar") return acciones.alEditarLinea?.(consumoId);
     if (accion === "buscar-catalogo") {
       const inp = raiz.querySelector<HTMLInputElement>("[data-buscar-catalogo]");
       await acciones.alBuscarCatalogo?.(inp?.value.trim() ?? "");
@@ -260,6 +258,8 @@ export function montarPanelCuenta(
       if (cod) await acciones.alAgregarCodigo?.(cod);
       return;
     }
+    if (!consumoId) return;
+    if (accion === "editar") return acciones.alEditarLinea?.(consumoId);
     if (accion === "anular") return acciones.alAnular(consumoId);
     if (accion === "pagar-linea") return acciones.alPagarLinea(consumoId);
     if (accion === "revertir") return acciones.alRevertir(consumoId);
