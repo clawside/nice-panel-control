@@ -287,3 +287,182 @@ mod tests {
         assert!(s.contains("401"));
     }
 }
+
+
+// ===========================================================================
+// Cuenta de consumo por sesión (fase 6)
+// ===========================================================================
+//
+// Reglas de contrato:
+// - Todo importe es entero en VES (nunca floats).
+// - La cuenta se liga al ID único de la sesión (`sesion_id`), nunca al
+//   usuario ni al nombre de la PC.
+// - El servidor calcula todos los totales: el panel solo pinta.
+// - Nada de esto procesa pagos ni emite facturas: "pagado" es solo el
+//   registro manual de que el cliente pagó en Saint.
+
+/// Estado de una línea de consumo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EstadoConsumo {
+    Pendiente,
+    Pagado,
+    Anulado,
+}
+
+/// Línea de consumo (producto o servicio) de una sesión.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Consumo {
+    pub id: String,
+    pub sesion_id: String,
+    pub nombre: String,
+    pub cantidad: u32,
+    pub precio_unitario_ves: u32,
+    /// cantidad × precio (calculado y persistido por el servidor).
+    pub importe_ves: u32,
+    pub estado: EstadoConsumo,
+    pub pagado_en: Option<DateTime<Utc>>,
+    pub pagado_por: Option<String>,
+    pub referencia: Option<String>,
+    pub agregado_por: String,
+    pub agregado_en: DateTime<Utc>,
+    pub actualizado_en: DateTime<Utc>,
+    pub anulado_en: Option<DateTime<Utc>>,
+    pub anulado_por: Option<String>,
+    pub motivo_anulacion: Option<String>,
+}
+
+/// Cambio registrado sobre una línea (auditoría, nunca se borra).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CambioConsumo {
+    pub id: i64,
+    pub consumo_id: String,
+    pub sesion_id: String,
+    pub ts: DateTime<Utc>,
+    pub operador: String,
+    pub accion: String,
+    pub antes: Option<String>,
+    pub despues: Option<String>,
+    pub detalle: Option<String>,
+}
+
+/// Pago registrado sobre la cuenta de la sesión (cobro manual en Saint).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PagoSesion {
+    pub id: String,
+    pub sesion_id: String,
+    pub importe_ves: u32,
+    pub referencia: Option<String>,
+    pub registrado_por: String,
+    pub registrado_en: DateTime<Utc>,
+}
+
+/// Resumen completo de la cuenta de una sesión (lo que pinta el panel).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CuentaSesion {
+    pub sesion_id: String,
+    pub pc_id: String,
+    pub estado_sesion: EstadoSesion,
+    pub inicio: DateTime<Utc>,
+    pub fin: Option<DateTime<Utc>>,
+    pub duracion_acreditada_seg: u64,
+    /// Importe del tiempo de cyber según la tarifa congelada.
+    pub importe_tiempo_ves: u32,
+    pub consumos: Vec<Consumo>,
+    /// Suma de consumos vigentes (pendientes + pagados; excluye anulados).
+    pub subtotal_productos_ves: u32,
+    /// importe_tiempo_ves + subtotal_productos_ves
+    pub total_ves: u32,
+    /// Pagos registrados (cobrados en Saint).
+    pub pagado_ves: u32,
+    pub pagos: Vec<PagoSesion>,
+    /// total_ves - pagado_ves (nunca negativo).
+    pub saldo_pendiente_ves: u32,
+    /// Cantidad de líneas vigentes (no anuladas).
+    pub productos_vigentes: u32,
+    /// Resumen corto para la tarjeta: "3 productos · Bs. 450".
+    pub resumen: String,
+}
+
+/// Alta de un consumo (idempotente por `idempotency_key`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgregarConsumoReq {
+    /// Opcional: la sesión también va en la URL (`/cuentas/{sesion_id}/consumos`).
+    #[serde(default)]
+    pub sesion_id: String,
+    pub nombre: String,
+    pub cantidad: u32,
+    pub precio_unitario_ves: u32,
+    pub idempotency_key: String,
+}
+
+/// Corrección de cantidad/precio de una línea (queda en auditoría).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CorregirConsumoReq {
+    /// Opcional: el consumo también va en la URL.
+    #[serde(default)]
+    pub consumo_id: String,
+    pub cantidad: u32,
+    pub precio_unitario_ves: u32,
+    pub motivo: Option<String>,
+}
+
+/// Anulación de una línea (no la borra; queda en auditoría).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AnularConsumoReq {
+    #[serde(default)]
+    pub consumo_id: String,
+    pub motivo: String,
+}
+
+/// Marcar una línea como pagada en Saint.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MarcarPagadoReq {
+    #[serde(default)]
+    pub consumo_id: String,
+    pub referencia: Option<String>,
+}
+
+/// Revertir el pago de una línea (corrección registrada).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RevertirPagoReq {
+    #[serde(default)]
+    pub consumo_id: String,
+    pub motivo: Option<String>,
+}
+
+/// Registrar un pago (cobro manual en Saint) sobre la cuenta de la sesión.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegistrarPagoReq {
+    #[serde(default)]
+    pub sesion_id: String,
+    pub importe_ves: u32,
+    pub referencia: Option<String>,
+    pub idempotency_key: String,
+}
+
+/// Respuesta con la cuenta actualizada tras cualquier operación.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CuentaResp {
+    pub cuenta: CuentaSesion,
+    /// `true` si la operación ya se había aplicado (idempotencia).
+    pub repetida: bool,
+}
+
+/// Resumen de una sesión cerrada con su cuenta (para pendientes/historial).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CuentaHistorial {
+    pub sesion_id: String,
+    pub pc_id: String,
+    pub pc_nombre: String,
+    pub inicio: DateTime<Utc>,
+    pub fin: Option<DateTime<Utc>>,
+    pub duracion_acreditada_seg: u64,
+    pub importe_tiempo_ves: u32,
+    pub subtotal_productos_ves: u32,
+    pub total_ves: u32,
+    pub pagado_ves: u32,
+    pub saldo_pendiente_ves: u32,
+    pub productos_vigentes: u32,
+    pub estado_sesion: EstadoSesion,
+}

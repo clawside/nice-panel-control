@@ -120,6 +120,68 @@ const MIGRACIONES: &[&str] = &[
         valor  TEXT NOT NULL
     );
     "#,
+    // 2 — cuenta de consumo por sesión (productos/servicios, pagos en Saint y
+    //     auditoría de correcciones). Ligado al ID único de sesión (`sesiones.id`).
+    r#"
+    CREATE TABLE consumos (
+        id                    TEXT PRIMARY KEY,
+        sesion_id             TEXT NOT NULL REFERENCES sesiones(id) ON DELETE CASCADE,
+        nombre                TEXT NOT NULL,
+        cantidad              INTEGER NOT NULL CHECK (cantidad > 0),
+        precio_unitario_ves   INTEGER NOT NULL CHECK (precio_unitario_ves >= 0),
+        importe_ves           INTEGER NOT NULL CHECK (importe_ves >= 0),
+        estado                TEXT NOT NULL DEFAULT 'pendiente'
+                              CHECK (estado IN ('pendiente', 'pagado', 'anulado')),
+        -- Pagado en Saint (cobro manual fuera del sistema; aquí solo consta).
+        pagado_en             TEXT,
+        pagado_por            TEXT,
+        referencia            TEXT,
+        -- El operador que agregó la línea y su hora.
+        agregado_por          TEXT NOT NULL,
+        agregado_en           TEXT NOT NULL,
+        actualizado_en        TEXT NOT NULL,
+        version               INTEGER NOT NULL DEFAULT 1,
+        -- Clave de idempotencia del alta (evita duplicados por reintento).
+        idempotencia          TEXT UNIQUE,
+        -- "anulado" guarda fecha/operador/motivo; las correcciones no borran.
+        anulado_en            TEXT,
+        anulado_por           TEXT,
+        motivo_anulacion      TEXT
+    );
+    CREATE INDEX consumos_sesion ON consumos(sesion_id, agregado_en);
+
+    -- Historial de cambios de cada línea (corrección de cantidad/precio,
+    -- anulación, pago). Nunca se borra: es la auditoría de la cuenta.
+    CREATE TABLE consumos_cambios (
+        id             INTEGER PRIMARY KEY AUTOINCREMENT,
+        consumo_id     TEXT NOT NULL REFERENCES consumos(id) ON DELETE CASCADE,
+        sesion_id      TEXT NOT NULL REFERENCES sesiones(id) ON DELETE CASCADE,
+        ts             TEXT NOT NULL,
+        operador       TEXT NOT NULL,
+        acción         TEXT NOT NULL,
+        antes          TEXT,
+        despues        TEXT,
+        detalle        TEXT
+    );
+    CREATE INDEX consumos_cambios_sesion ON consumos_cambios(sesion_id, id);
+
+    -- Pagos registrados sobre la cuenta de la sesión (cobro manual en Saint;
+    -- el sistema no procesa pagos). Un pago puede cubrir varios productos o
+    -- todo el saldo; el saldo pendiente se calcula en el servidor.
+    CREATE TABLE pagos_sesion (
+        id              TEXT PRIMARY KEY,
+        sesion_id       TEXT NOT NULL REFERENCES sesiones(id) ON DELETE CASCADE,
+        importe_ves     INTEGER NOT NULL CHECK (importe_ves > 0),
+        referencia      TEXT,
+        registrado_por  TEXT NOT NULL,
+        registrado_en   TEXT NOT NULL,
+        idempotencia    TEXT UNIQUE,
+        -- Si el pago cubre la cuenta completa o productos seleccionados.
+        tipo            TEXT NOT NULL DEFAULT 'cuenta'
+                        CHECK (tipo IN ('cuenta', 'productos'))
+    );
+    CREATE INDEX pagos_sesion_sesion ON pagos_sesion(sesion_id, registrado_en);
+    "#,
 ];
 
 /// Abre (o crea) la base y aplica migraciones pendientes. WAL + FK +
@@ -250,12 +312,7 @@ pub fn cambiar_tarifa(conn: &Connection, nueva: &Tarifa, actor: &str) -> Result<
             ts_a_texto(&Utc::now())
         ],
     )?;
-    registrar_evento_tx(
-        &tx,
-        actor,
-        "tarifa_cambiada",
-        Some(&serde_json::to_string(&tarifa_a_dto(nueva)).unwrap()),
-    )?;
+    registrar_evento_tx(&tx, actor, "tarifa_cambiada", Some(&serde_json::to_string(&tarifa_a_dto(nueva)).unwrap()))?;
     tx.commit()?;
     Ok(*nueva)
 }
@@ -305,16 +362,11 @@ pub fn respaldar(conn: &Connection, destino: &str) -> Result<()> {
     // Solo dentro de un directorio existente; nunca sobre la propia base.
     let p = std::path::Path::new(destino);
     if !p.is_absolute() {
-        return Err(Error::Invalido(
-            "la ruta de respaldo debe ser absoluta".into(),
-        ));
+        return Err(Error::Invalido("la ruta de respaldo debe ser absoluta".into()));
     }
     if let Some(dir) = p.parent() {
         if !dir.is_dir() {
-            return Err(Error::Invalido(format!(
-                "directorio de respaldo inexistente: {}",
-                dir.display()
-            )));
+            return Err(Error::Invalido(format!("directorio de respaldo inexistente: {}", dir.display())));
         }
     }
     if p.exists() {
@@ -395,9 +447,7 @@ pub fn reconciliar_sesion(
         ],
     )?;
     if n == 0 {
-        return Err(Error::Conflicto(
-            "la sesión cambió de estado mientras se reconciliaba".into(),
-        ));
+        return Err(Error::Conflicto("la sesión cambió de estado mientras se reconciliaba".into()));
     }
     registrar_evento_tx(
         &tx,
@@ -457,8 +507,9 @@ pub fn interrumpidas(conn: &Connection) -> Result<Vec<SesionHistorial>> {
 
 /// Lista eventos de auditoría recientes (máx. 100).
 pub fn eventos_recientes(conn: &Connection) -> Result<Vec<ciber_protocolo::EventoAuditoria>> {
-    let mut stmt = conn
-        .prepare("SELECT id, ts, actor, accion, detalle FROM eventos ORDER BY id DESC LIMIT 100")?;
+    let mut stmt = conn.prepare(
+        "SELECT id, ts, actor, accion, detalle FROM eventos ORDER BY id DESC LIMIT 100",
+    )?;
     let filas = stmt
         .query_map([], |r| {
             Ok(ciber_protocolo::EventoAuditoria {
@@ -492,10 +543,7 @@ pub fn renombrar_pc(conn: &Connection, pc_id: &str, nombre: &str, actor: &str) -
         conn,
         actor,
         "pc_renombrada",
-        Some(&format!(
-            "{{\"pc\":\"{pc_id}\",\"nombre\":\"{}\"}}",
-            nombre.replace('"', "'")
-        )),
+        Some(&format!("{{\"pc\":\"{pc_id}\",\"nombre\":\"{}\"}}", nombre.replace('"', "'"))),
     )?;
     Ok(())
 }
@@ -503,26 +551,16 @@ pub fn renombrar_pc(conn: &Connection, pc_id: &str, nombre: &str, actor: &str) -
 /// Revoca el token del agente de una PC (admin): la PC deja de poder latir
 /// hasta re-enrolar. No borra la PC ni sus sesiones.
 pub fn revocar_token_pc(conn: &Connection, pc_id: &str, actor: &str) -> Result<()> {
-    let n = conn.execute(
-        "UPDATE agentes SET revocado = 1 WHERE pc_id = ?1",
-        params![pc_id],
-    )?;
+    let n = conn.execute("UPDATE agentes SET revocado = 1 WHERE pc_id = ?1", params![pc_id])?;
     if n == 0 {
-        return Err(Error::NoEncontrado(format!(
-            "sin agente enrolado para {pc_id}"
-        )));
+        return Err(Error::NoEncontrado(format!("sin agente enrolado para {pc_id}")));
     }
     registrar_evento(conn, actor, "agente_revocado", Some(pc_id))?;
     Ok(())
 }
 
 /// Registra un evento de auditoría.
-pub fn registrar_evento(
-    conn: &Connection,
-    actor: &str,
-    accion: &str,
-    detalle: Option<&str>,
-) -> Result<()> {
+pub fn registrar_evento(conn: &Connection, actor: &str, accion: &str, detalle: Option<&str>) -> Result<()> {
     conn.execute(
         "INSERT INTO eventos (ts, actor, accion, detalle) VALUES (?1, ?2, ?3, ?4)",
         params![ts_a_texto(&Utc::now()), actor, accion, detalle],
@@ -530,12 +568,7 @@ pub fn registrar_evento(
     Ok(())
 }
 
-fn registrar_evento_tx(
-    tx: &rusqlite::Transaction<'_>,
-    actor: &str,
-    accion: &str,
-    detalle: Option<&str>,
-) -> Result<()> {
+fn registrar_evento_tx(tx: &rusqlite::Transaction<'_>, actor: &str, accion: &str, detalle: Option<&str>) -> Result<()> {
     tx.execute(
         "INSERT INTO eventos (ts, actor, accion, detalle) VALUES (?1, ?2, ?3, ?4)",
         params![ts_a_texto(&Utc::now()), actor, accion, detalle],
@@ -610,20 +643,10 @@ pub fn listar_pcs(conn: &Connection, ahora: DateTime<Utc>) -> Result<Vec<Pc>> {
                 let reciente = latido_ts
                     .map(|t| (ahora - t).num_seconds() <= LATIDO_MAX_SEG)
                     .unwrap_or(false);
-                if reciente {
-                    EstadoPc::Disponible
-                } else {
-                    EstadoPc::Desconectada
-                }
+                if reciente { EstadoPc::Disponible } else { EstadoPc::Desconectada }
             }
         };
-        out.push(Pc {
-            id,
-            nombre,
-            estado,
-            ultimo_latido: latido_ts,
-            sesion_activa: sesion,
-        });
+        out.push(Pc { id, nombre, estado, ultimo_latido: latido_ts, sesion_activa: sesion });
     }
     Ok(out)
 }
@@ -652,17 +675,12 @@ pub fn iniciar_sesion(
         .optional()?
     {
         let s = sesion_por_id(conn, &id)?.ok_or(Error::NoEncontrado(id.clone()))?;
-        return Ok(InicioSesion {
-            sesion: s,
-            repetida: true,
-        });
+        return Ok(InicioSesion { sesion: s, repetida: true });
     }
 
     // 2) PC existente.
     let existe: Option<i64> = conn
-        .query_row("SELECT 1 FROM pcs WHERE id = ?1", params![pc_id], |r| {
-            r.get(0)
-        })
+        .query_row("SELECT 1 FROM pcs WHERE id = ?1", params![pc_id], |r| r.get(0))
         .optional()?;
     if existe.is_none() {
         return Err(Error::NoEncontrado(format!("PC {pc_id}")));
@@ -670,9 +688,7 @@ pub fn iniciar_sesion(
 
     // 3) Una sola sesión abierta por PC (además del índice único parcial).
     if sesion_abierta(conn, pc_id)?.is_some() {
-        return Err(Error::Conflicto(format!(
-            "la PC {pc_id} ya tiene una sesión abierta"
-        )));
+        return Err(Error::Conflicto(format!("la PC {pc_id} ya tiene una sesión abierta")));
     }
 
     // 4) Tarifa vigente congelada al iniciar.
@@ -696,18 +712,10 @@ pub fn iniciar_sesion(
             idempotency_key
         ],
     )?;
-    registrar_evento_tx(
-        &tx,
-        operador,
-        "sesion_iniciada",
-        Some(&format!("{{\"pc\":\"{pc_id}\",\"sesion\":\"{id}\"}}")),
-    )?;
+    registrar_evento_tx(&tx, operador, "sesion_iniciada", Some(&format!("{{\"pc\":\"{pc_id}\",\"sesion\":\"{id}\"}}")))?;
     tx.commit()?;
     let s = sesion_por_id(conn, &id)?.ok_or(Error::NoEncontrado(id.clone()))?;
-    Ok(InicioSesion {
-        sesion: s,
-        repetida: false,
-    })
+    Ok(InicioSesion { sesion: s, repetida: false })
 }
 
 fn sesion_por_id(conn: &Connection, id: &str) -> Result<Option<SesionResumen>> {
@@ -811,14 +819,7 @@ pub fn finalizar_sesion(
                 "SELECT tarifa_precio, tarifa_bloque, tarifa_tolerancia, tarifa_minimo
                  FROM sesiones WHERE id = ?1",
                 params![sesion_id],
-                |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, i64>(1)?,
-                        r.get::<_, i64>(2)?,
-                        r.get::<_, i64>(3)?,
-                    ))
-                },
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?)),
             )?;
             tarifa_de_columnas(p as u32, b as u32, t as u32, m as u32)
         };
@@ -847,10 +848,7 @@ pub fn finalizar_sesion(
             let s = sesion_por_id(conn, sesion_id)?.ok_or(Error::NoEncontrado(sesion_id.into()))?;
             return Err(Error::Conflicto(format!(
                 "sesión {sesion_id} ya fue finalizada por otra operación (estado actual: {})",
-                match s.interrumpida {
-                    true => "interrumpida",
-                    false => "cerrada",
-                }
+                match s.interrumpida { true => "interrumpida", false => "cerrada" }
             )));
         }
         registrar_evento_tx(&tx, operador, "sesion_finalizada", Some(&format!(
@@ -1032,9 +1030,7 @@ pub fn heartbeat_agente(
     ahora: DateTime<Utc>,
 ) -> Result<(Option<SesionResumen>, InstruccionAgente)> {
     let existe: Option<i64> = conn
-        .query_row("SELECT 1 FROM pcs WHERE id = ?1", params![pc_id], |r| {
-            r.get(0)
-        })
+        .query_row("SELECT 1 FROM pcs WHERE id = ?1", params![pc_id], |r| r.get(0))
         .optional()?;
     if existe.is_none() {
         return Err(Error::NoEncontrado(format!("PC {pc_id}")));
@@ -1044,10 +1040,13 @@ pub fn heartbeat_agente(
         params![pc_id, ts_a_texto(&ahora)],
     )?;
     let sesion = sesion_abierta(conn, pc_id)?;
+    // Política del cibercafé (opción A): sin sesión activa el cliente queda
+    // BLOQUEADO (ventana de bloqueo en su PC). Con sesión activa se desbloquea;
+    // si la sesión quedó interrumpida se mantiene el bloqueo hasta reconciliar.
     let instruccion = match &sesion {
-        Some(s) if !s.interrumpida => InstruccionAgente::IniciarSesion,
+        Some(s) if !s.interrumpida => InstruccionAgente::Desbloquear,
         Some(_) => InstruccionAgente::Bloquear,
-        None => InstruccionAgente::Desbloquear,
+        None => InstruccionAgente::Bloquear,
     };
     Ok((sesion, instruccion))
 }
@@ -1078,15 +1077,11 @@ mod tests {
     #[test]
     fn migraciones_aplican_una_vez() {
         let c = abrir_memoria().unwrap();
-        let v: i64 = c
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(v, 1);
+        let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, 2);
         // Aplicar de nuevo no falla ni duplica.
         migrar(&c).unwrap();
-        let n: i64 = c
-            .query_row("SELECT COUNT(*) FROM tarifas", [], |r| r.get(0))
-            .unwrap();
+        let n: i64 = c.query_row("SELECT COUNT(*) FROM tarifas", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 0);
     }
 
@@ -1102,19 +1097,11 @@ mod tests {
     #[test]
     fn cambiar_tarifa_valida_y_persiste() {
         let c = conn();
-        let nueva = Tarifa {
-            precio_bloque_ves: 300,
-            minutos_bloque: 15,
-            tolerancia_min: 5,
-            minimo_ves: 300,
-        };
+        let nueva = Tarifa { precio_bloque_ves: 300, minutos_bloque: 15, tolerancia_min: 5, minimo_ves: 300 };
         cambiar_tarifa(&c, &nueva, "admin").unwrap();
         assert_eq!(tarifa_vigente(&c).unwrap().precio_bloque_ves, 300);
         // inválida (bloque 0) se rechaza
-        let mala = Tarifa {
-            minutos_bloque: 0,
-            ..nueva
-        };
+        let mala = Tarifa { minutos_bloque: 0, ..nueva };
         assert!(cambiar_tarifa(&c, &mala, "admin").is_err());
     }
 
@@ -1128,17 +1115,7 @@ mod tests {
         let r2 = iniciar_sesion(&c, "PC-01", "admin", "k2", ahora);
         assert!(matches!(r2, Err(Error::Conflicto(_))));
         // Cambiar la tarifa no afecta la sesión ya iniciada.
-        cambiar_tarifa(
-            &c,
-            &Tarifa {
-                precio_bloque_ves: 500,
-                minutos_bloque: 15,
-                tolerancia_min: 5,
-                minimo_ves: 500,
-            },
-            "admin",
-        )
-        .unwrap();
+        cambiar_tarifa(&c, &Tarifa { precio_bloque_ves: 500, minutos_bloque: 15, tolerancia_min: 5, minimo_ves: 500 }, "admin").unwrap();
         let s = sesion_abierta(&c, "PC-01").unwrap().unwrap();
         assert_eq!(s.tarifa.precio_bloque_ves, 250);
         // La PC-02 usa la tarifa nueva.
@@ -1154,9 +1131,7 @@ mod tests {
         let b = iniciar_sesion(&c, "PC-01", "admin", "idem-1", ahora).unwrap();
         assert!(b.repetida);
         assert_eq!(a.sesion.id, b.sesion.id);
-        let n: i64 = c
-            .query_row("SELECT COUNT(*) FROM sesiones", [], |r| r.get(0))
-            .unwrap();
+        let n: i64 = c.query_row("SELECT COUNT(*) FROM sesiones", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 1);
     }
 
@@ -1198,32 +1173,16 @@ mod tests {
         assert!(pcs.iter().all(|p| p.estado == EstadoPc::Desconectada));
         // Latido reciente → Disponible.
         heartbeat_agente(&c, "PC-01", "0.1", ahora).unwrap();
-        let p1 = listar_pcs(&c, ahora)
-            .unwrap()
-            .into_iter()
-            .find(|p| p.id == "PC-01")
-            .unwrap();
+        let p1 = listar_pcs(&c, ahora).unwrap().into_iter().find(|p| p.id == "PC-01").unwrap();
         assert_eq!(p1.estado, EstadoPc::Disponible);
         // Con sesión → EnUso.
         iniciar_sesion(&c, "PC-01", "admin", "k1", ahora).unwrap();
-        let p1 = listar_pcs(&c, ahora)
-            .unwrap()
-            .into_iter()
-            .find(|p| p.id == "PC-01")
-            .unwrap();
+        let p1 = listar_pcs(&c, ahora).unwrap().into_iter().find(|p| p.id == "PC-01").unwrap();
         assert_eq!(p1.estado, EstadoPc::EnUso);
         // Latido viejo sin sesión → Desconectada.
         let viejo = ahora - chrono::Duration::seconds(LATIDO_MAX_SEG + 10);
-        c.execute(
-            "UPDATE pcs SET ultimo_latido = ?1 WHERE id = 'PC-02'",
-            params![ts_a_texto(&viejo)],
-        )
-        .unwrap();
-        let p2 = listar_pcs(&c, ahora)
-            .unwrap()
-            .into_iter()
-            .find(|p| p.id == "PC-02")
-            .unwrap();
+        c.execute("UPDATE pcs SET ultimo_latido = ?1 WHERE id = 'PC-02'", params![ts_a_texto(&viejo)]).unwrap();
+        let p2 = listar_pcs(&c, ahora).unwrap().into_iter().find(|p| p.id == "PC-02").unwrap();
         assert_eq!(p2.estado, EstadoPc::Desconectada);
     }
 
@@ -1235,18 +1194,10 @@ mod tests {
         iniciar_sesion(&c, "PC-01", "admin", "k1", ahora).unwrap();
         // PC deja de latir.
         let viejo = ahora - chrono::Duration::seconds(LATIDO_MAX_SEG + 10);
-        c.execute(
-            "UPDATE pcs SET ultimo_latido = ?1 WHERE id = 'PC-01'",
-            params![ts_a_texto(&viejo)],
-        )
-        .unwrap();
+        c.execute("UPDATE pcs SET ultimo_latido = ?1 WHERE id = 'PC-01'", params![ts_a_texto(&viejo)]).unwrap();
         let n = marcar_interrumpidas_sin_latido(&c, ahora).unwrap();
         assert_eq!(n, 1);
-        let p1 = listar_pcs(&c, ahora)
-            .unwrap()
-            .into_iter()
-            .find(|p| p.id == "PC-01")
-            .unwrap();
+        let p1 = listar_pcs(&c, ahora).unwrap().into_iter().find(|p| p.id == "PC-01").unwrap();
         assert_eq!(p1.estado, EstadoPc::Interrumpida);
         // No se factura tiempo extra: la sesión conserva 0 s acreditados.
         assert_eq!(p1.sesion_activa.unwrap().duracion_acreditada_seg, 0);
@@ -1275,11 +1226,11 @@ mod tests {
         let ahora = Utc::now();
         let (s, i) = heartbeat_agente(&c, "PC-01", "0.1", ahora).unwrap();
         assert!(s.is_none());
-        assert_eq!(i, InstruccionAgente::Desbloquear);
+        assert_eq!(i, InstruccionAgente::Bloquear);
         iniciar_sesion(&c, "PC-01", "admin", "k1", ahora).unwrap();
         let (s, i) = heartbeat_agente(&c, "PC-01", "0.1", ahora).unwrap();
         assert!(s.is_some());
-        assert_eq!(i, InstruccionAgente::IniciarSesion);
+        assert_eq!(i, InstruccionAgente::Desbloquear);
     }
 
     #[test]

@@ -29,10 +29,12 @@ impl VerificadorHuella {
             .to_ascii_lowercase()
             .replace([':', ' '], "");
         if h.len() != 64 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err("huella_cert debe ser SHA-256 en hex (64 caracteres)".into());
+            return Err(
+                "huella_cert debe ser SHA-256 en hex (64 caracteres)".into(),
+            );
         }
         #[allow(deprecated)] // proveedor estándar; el aviso de PQ es informativo
-        let proveedor = rustls::crypto::ring::default_provider();
+    let proveedor = rustls::crypto::ring::default_provider();
         Ok(Self {
             huella_hex: h,
             proveedor,
@@ -112,11 +114,7 @@ mod tests {
         assert!(VerificadorHuella::nuevo("corta").is_err());
         assert!(VerificadorHuella::nuevo(&"z".repeat(64)).is_err());
         // Acepta formato con dos puntos/espacios y mayúsculas.
-        let con: String = (0..32)
-            .map(|_| "AB:")
-            .collect::<String>()
-            .trim_end_matches(':')
-            .to_string();
+        let con: String = (0..32).map(|_| "AB:").collect::<String>().trim_end_matches(':').to_string();
         let mut v = con.clone();
         v.push_str(&":".repeat(0));
         assert!(VerificadorHuella::nuevo(&con).is_ok());
@@ -127,9 +125,6 @@ mod tests {
         let der = CertificateDer::from(vec![1u8, 2, 3, 4]);
         let got = huella_certificado(&der);
         assert_eq!(got.len(), 64);
-        assert_ne!(
-            got,
-            huella_certificado(&CertificateDer::from(vec![1u8, 2, 3, 5]))
-        );
+        assert_ne!(got, huella_certificado(&CertificateDer::from(vec![1u8, 2, 3, 5])));
     }
 }

@@ -32,11 +32,7 @@ pub fn hash_password(password: &str) -> Result<String> {
 /// parseo (si el hash está corrupto, simplemente no valida).
 pub fn verificar_password(password: &str, hash: &str) -> bool {
     PasswordHash::new(hash)
-        .map(|h| {
-            Argon2::default()
-                .verify_password(password.as_bytes(), &h)
-                .is_ok()
-        })
+        .map(|h| Argon2::default().verify_password(password.as_bytes(), &h).is_ok())
         .unwrap_or(false)
 }
 
@@ -135,10 +131,7 @@ pub fn validar_token_admin(conn: &Connection, token: &str) -> Result<(String, St
     };
     let expira_epoch: i64 = expira.parse().unwrap_or(0);
     if expira_epoch < ahora_epoch() {
-        conn.execute(
-            "DELETE FROM sesiones_admin WHERE token_hash = ?1",
-            params![sha256_hex(token)],
-        )?;
+        conn.execute("DELETE FROM sesiones_admin WHERE token_hash = ?1", params![sha256_hex(token)])?;
         return Err(Error::NoAutorizado("token vencido".into()));
     }
     Ok((usuario, rol))
@@ -148,9 +141,7 @@ pub fn validar_token_admin(conn: &Connection, token: &str) -> Result<(String, St
 /// (en base se guarda solo el hash).
 pub fn registrar_agente(conn: &Connection, pc_id: &str) -> Result<String> {
     let existe: Option<i64> = conn
-        .query_row("SELECT 1 FROM pcs WHERE id = ?1", params![pc_id], |r| {
-            r.get(0)
-        })
+        .query_row("SELECT 1 FROM pcs WHERE id = ?1", params![pc_id], |r| r.get(0))
         .optional()?;
     if existe.is_none() {
         return Err(Error::NoEncontrado(format!("PC {pc_id}")));
@@ -186,10 +177,7 @@ pub fn validar_token_agente(conn: &Connection, token: &str) -> Result<String> {
 
 /// Revoca el token de un agente (la PC queda sin poder latir hasta re-enrolar).
 pub fn revocar_agente(conn: &Connection, pc_id: &str) -> Result<()> {
-    conn.execute(
-        "UPDATE agentes SET revocado = 1 WHERE pc_id = ?1",
-        params![pc_id],
-    )?;
+    conn.execute("UPDATE agentes SET revocado = 1 WHERE pc_id = ?1", params![pc_id])?;
     Ok(())
 }
 
@@ -224,9 +212,7 @@ mod tests {
         assert_eq!(r, "admin");
         // El token no se guarda en claro.
         let guardado: String = c
-            .query_row("SELECT token_hash FROM sesiones_admin LIMIT 1", [], |r| {
-                r.get(0)
-            })
+            .query_row("SELECT token_hash FROM sesiones_admin LIMIT 1", [], |r| r.get(0))
             .unwrap();
         assert_ne!(guardado, s.token);
     }
@@ -235,14 +221,8 @@ mod tests {
     fn login_rechaza_mala_clave_y_usuario_inexistente() {
         let c = conn();
         crear_usuario(&c, "admin", "clave-fuerte-1", "admin").unwrap();
-        assert!(matches!(
-            login(&c, "admin", "mala"),
-            Err(Error::NoAutorizado(_))
-        ));
-        assert!(matches!(
-            login(&c, "nadie", "clave-fuerte-1"),
-            Err(Error::NoAutorizado(_))
-        ));
+        assert!(matches!(login(&c, "admin", "mala"), Err(Error::NoAutorizado(_))));
+        assert!(matches!(login(&c, "nadie", "clave-fuerte-1"), Err(Error::NoAutorizado(_))));
         // Mismo mensaje en ambos casos (no filtra si el usuario existe).
     }
 
@@ -251,12 +231,8 @@ mod tests {
         let c = conn();
         crear_usuario(&c, "admin", "clave-fuerte-1", "admin").unwrap();
         let s = login(&c, "admin", "clave-fuerte-1").unwrap();
-        c.execute("UPDATE sesiones_admin SET expira_en = '1'", [])
-            .unwrap();
-        assert!(matches!(
-            validar_token_admin(&c, &s.token),
-            Err(Error::NoAutorizado(_))
-        ));
+        c.execute("UPDATE sesiones_admin SET expira_en = '1'", []).unwrap();
+        assert!(matches!(validar_token_admin(&c, &s.token), Err(Error::NoAutorizado(_))));
     }
 
     #[test]
@@ -265,10 +241,7 @@ mod tests {
         let tok = registrar_agente(&c, "PC-01").unwrap();
         assert_eq!(validar_token_agente(&c, &tok).unwrap(), "PC-01");
         revocar_agente(&c, "PC-01").unwrap();
-        assert!(matches!(
-            validar_token_agente(&c, &tok),
-            Err(Error::NoAutorizado(_))
-        ));
+        assert!(matches!(validar_token_agente(&c, &tok), Err(Error::NoAutorizado(_))));
         // Un token de otra PC no sirve.
         assert!(validar_token_agente(&c, "otro-token").is_err());
     }

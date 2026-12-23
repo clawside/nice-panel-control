@@ -13,13 +13,17 @@
 //!   la huella SHA-256 del certificado en `agente.json`. `--dev-insecure` solo
 //!   se admite contra localhost.
 
+use ciber_agente::bloqueo::{Bloqueo, MENSAJE_BLOQUEO};
 use ciber_agente::{siguiente_backoff, ConfigAgente, EstadoAgente, Instruccion, Nucleo};
 use ciber_protocolo::{HeartbeatAgente, HeartbeatResp, InstruccionAgente};
 use std::time::Duration;
 
 fn leer_config(ruta: &str) -> Result<ConfigAgente, String> {
     let txt = std::fs::read_to_string(ruta).map_err(|e| format!("leer {ruta}: {e}"))?;
-    serde_json::from_str(&txt).map_err(|e| format!("parsear {ruta}: {e}"))
+    // Tolerar BOM UTF-8 (PowerShell `Set-Content -Encoding UTF8` lo agrega) y
+    // espacios/BOM al inicio; `serde_json` no acepta BOM.
+    let txt = txt.strip_prefix('\u{feff}').unwrap_or(&txt);
+    serde_json::from_str(txt).map_err(|e| format!("parsear {ruta}: {e}"))
 }
 
 fn es_loopback(url: &str) -> bool {
@@ -64,21 +68,18 @@ fn construir_cliente(cfg: &ConfigAgente) -> Result<reqwest::Client, String> {
     #[allow(deprecated)] // proveedor estándar; el aviso de PQ es informativo
     let proveedor = rustls::crypto::ring::default_provider();
     let mut tls_cfg = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(proveedor))
-        .with_safe_default_protocol_versions()
-        .map_err(|e| e.to_string())?
-        .dangerous()
-        .with_custom_certificate_verifier(std::sync::Arc::new(verificador))
-        .with_no_client_auth();
+    .with_safe_default_protocol_versions()
+    .map_err(|e| e.to_string())?
+    .dangerous()
+    .with_custom_certificate_verifier(std::sync::Arc::new(verificador))
+    .with_no_client_auth();
     tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
     b = b.use_preconfigured_tls(tls_cfg);
     b.build().map_err(|e| e.to_string())
 }
 
 async fn un_heartbeat(cli: &reqwest::Client, cfg: &ConfigAgente) -> Result<HeartbeatResp, String> {
-    let url = format!(
-        "{}/api/v1/agente/heartbeat",
-        cfg.servidor.trim_end_matches('/')
-    );
+    let url = format!("{}/api/v1/agente/heartbeat", cfg.servidor.trim_end_matches('/'));
     let body = HeartbeatAgente {
         pc_id: cfg.pc_id.clone(),
         version: env!("CARGO_PKG_VERSION").to_string(),
@@ -94,9 +95,7 @@ async fn un_heartbeat(cli: &reqwest::Client, cfg: &ConfigAgente) -> Result<Heart
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status()));
     }
-    resp.json::<HeartbeatResp>()
-        .await
-        .map_err(|e| e.to_string())
+    resp.json::<HeartbeatResp>().await.map_err(|e| e.to_string())
 }
 
 #[tokio::main]
@@ -154,6 +153,7 @@ async fn main() {
     };
 
     let mut nucleo = Nucleo::default();
+    let bloqueo = Bloqueo::nuevo();
     let intervalo = Duration::from_secs(cfg.intervalo_seg.max(1));
     let max = Duration::from_secs(cfg.backoff_max_seg.max(1));
     let mut backoff = intervalo;
@@ -163,6 +163,16 @@ async fn main() {
             Ok(resp) => {
                 let sesion = resp.sesion_activa.map(|s| s.id);
                 nucleo.exito(sesion, a_instruccion(&resp.instruccion));
+                // Aplicar la instrucción del servidor (opción A):
+                //  - Sin sesión activa y sin permiso → ventana de bloqueo.
+                //  - Con sesión activa → sin bloqueo.
+                match nucleo.ultima_instruccion {
+                    Instruccion::Bloquear => bloqueo.mostrar(MENSAJE_BLOQUEO),
+                    Instruccion::Desbloquear
+                    | Instruccion::IniciarSesion
+                    | Instruccion::Nada
+                    | Instruccion::FinalizarSesion => bloqueo.ocultar(),
+                }
                 backoff = intervalo;
                 println!(
                     "agente {}: {:?} instruccion={:?} sesion={:?}",
@@ -178,11 +188,7 @@ async fn main() {
             }
         }
         if una_vez {
-            std::process::exit(if nucleo.estado == EstadoAgente::EnLinea {
-                0
-            } else {
-                1
-            });
+            std::process::exit(if nucleo.estado == EstadoAgente::EnLinea { 0 } else { 1 });
         }
         let espera = if nucleo.estado == EstadoAgente::EnLinea {
             backoff = intervalo;

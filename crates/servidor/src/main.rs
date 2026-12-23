@@ -46,15 +46,11 @@ fn parsear() -> Result<Opts, String> {
             }
             "--tls-cert" => {
                 i += 1;
-                o.tls_cert = Some(PathBuf::from(
-                    args.get(i).ok_or("falta valor para --tls-cert")?,
-                ));
+                o.tls_cert = Some(PathBuf::from(args.get(i).ok_or("falta valor para --tls-cert")?));
             }
             "--tls-key" => {
                 i += 1;
-                o.tls_key = Some(PathBuf::from(
-                    args.get(i).ok_or("falta valor para --tls-key")?,
-                ));
+                o.tls_key = Some(PathBuf::from(args.get(i).ok_or("falta valor para --tls-key")?));
             }
             "--dev-insecure" => o.dev_insecure = true,
             "--help" | "-h" => {
@@ -88,10 +84,7 @@ fn main() {
         }
     };
     if opts.dev_insecure && !es_loopback(&opts.listen) {
-        eprintln!(
-            "ciber-servidor: --dev-insecure solo se permite en localhost (escucha: {})",
-            opts.listen
-        );
+        eprintln!("ciber-servidor: --dev-insecure solo se permite en localhost (escucha: {})", opts.listen);
         std::process::exit(2);
     }
 
@@ -100,10 +93,7 @@ fn main() {
     let conn = match db::abrir(&opts.db) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!(
-                "ciber-servidor: no se pudo abrir la base {}: {e}",
-                opts.db.display()
-            );
+            eprintln!("ciber-servidor: no se pudo abrir la base {}: {e}", opts.db.display());
             std::process::exit(1);
         }
     };
@@ -145,12 +135,8 @@ fn main() {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
         loop {
             tick.tick().await;
-            let Ok(conn) = estado_barrido.db.lock() else {
-                continue;
-            };
-            let Ok(mut reloj) = estado_barrido.reloj.lock() else {
-                continue;
-            };
+            let Ok(conn) = estado_barrido.db.lock() else { continue };
+            let Ok(mut reloj) = estado_barrido.reloj.lock() else { continue };
             let ahora = chrono::Utc::now();
             let _ = ciber_servidor::db::acreditar_sesiones_vivas(&conn, &mut reloj, ahora, 5);
             let _ = ciber_servidor::db::marcar_interrumpidas_sin_latido(&conn, ahora);
@@ -163,25 +149,46 @@ fn main() {
 
     rt.block_on(async move {
         if opts.dev_insecure {
-            eprintln!(
-                "ciber-servidor {SERVIDOR_VERSION} (DESARROLLO, HTTP plano) en http://{addr}"
-            );
+            eprintln!("ciber-servidor {SERVIDOR_VERSION} (DESARROLLO, HTTP plano) en http://{addr}");
             let listener = tokio::net::TcpListener::bind(addr).await.expect("bind");
             axum::serve(listener, app).await.expect("serve");
         } else {
-            // Certificado: el provisto o uno autofirmado nuevo.
+            // Certificado: los archivos dados (--tls-cert/--tls-key) o, si no,
+            // los persistentes junto a la base (`tls/cert.pem` y `tls/key.pem`).
+            // Así la huella NO cambia entre reinicios: el panel y los agentes la
+            // fijan una vez y siguen validando.
             let (cert_pem, key_pem) = match (&opts.tls_cert, &opts.tls_key) {
                 (Some(c), Some(k)) => (
                     std::fs::read_to_string(c).expect("leer cert"),
                     std::fs::read_to_string(k).expect("leer key"),
                 ),
                 _ => {
-                    let cert = rcgen::generate_simple_self_signed(vec![
-                        "nice-panel.local".to_string(),
-                        "localhost".to_string(),
-                    ])
-                    .expect("rcgen");
-                    (cert.cert.pem(), cert.signing_key.serialize_pem())
+                    let dir = opts
+                        .db
+                        .parent()
+                        .map(|p| p.to_path_buf())
+                        .unwrap_or_else(|| PathBuf::from("."))
+                        .join("tls");
+                    let cert_path = dir.join("cert.pem");
+                    let key_path = dir.join("key.pem");
+                    if cert_path.is_file() && key_path.is_file() {
+                        (
+                            std::fs::read_to_string(&cert_path).expect("leer cert"),
+                            std::fs::read_to_string(&key_path).expect("leer key"),
+                        )
+                    } else {
+                        let cert = rcgen::generate_simple_self_signed(vec![
+                            "nice-panel.local".to_string(),
+                            "localhost".to_string(),
+                        ])
+                        .expect("rcgen");
+                        let (c, k) = (cert.cert.pem(), cert.signing_key.serialize_pem());
+                        std::fs::create_dir_all(&dir).expect("crear tls/");
+                        std::fs::write(&cert_path, &c).expect("guardar cert");
+                        std::fs::write(&key_path, &k).expect("guardar key");
+                        eprintln!("certificado TLS nuevo guardado en {}", cert_path.display());
+                        (c, k)
+                    }
                 }
             };
             let huella = huella_sha256(&cert_pem);

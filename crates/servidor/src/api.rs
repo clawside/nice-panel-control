@@ -6,6 +6,7 @@
 //! solo se permite en loopback (localhost), nunca en la LAN.
 
 use crate::auth;
+use crate::consumos as dom;
 use crate::db::{self, Error};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -14,9 +15,11 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use ciber_protocolo::{
-    CambiarTarifaReq, ErrorApi, EstadoPc, EstadoResp, FinalizarSesionReq, FinalizarSesionResp,
-    HeartbeatAgente, HeartbeatResp, IniciarSesionReq, IniciarSesionResp, LoginReq, LoginResp, Rol,
-    SaludResp, SesionHistorial, TarifaDto, API_VERSION,
+    AgregarConsumoReq, AnularConsumoReq, CambiarTarifaReq, CambioConsumo, CorregirConsumoReq,
+    CuentaHistorial, CuentaResp, CuentaSesion, ErrorApi, EstadoPc, EstadoResp, FinalizarSesionReq,
+    FinalizarSesionResp, HeartbeatAgente, HeartbeatResp, IniciarSesionReq, IniciarSesionResp,
+    LoginReq, LoginResp, MarcarPagadoReq, RegistrarPagoReq, RevertirPagoReq, Rol, SaludResp,
+    SesionHistorial, TarifaDto, API_VERSION,
 };
 use ciber_tarifa::Tarifa;
 use rusqlite::Connection;
@@ -99,11 +102,7 @@ fn dto_a_tarifa(d: &TarifaDto) -> Tarifa {
 }
 
 fn rol_de(s: &str) -> Rol {
-    if s == "admin" {
-        Rol::Admin
-    } else {
-        Rol::Operador
-    }
+    if s == "admin" { Rol::Admin } else { Rol::Operador }
 }
 
 /// Sanitiza texto que venga de fuera antes de guardarlo/registrarlo: sin
@@ -127,7 +126,10 @@ async fn salud(State(state): State<SharedState>) -> Json<SaludResp> {
     })
 }
 
-async fn login(State(state): State<SharedState>, Json(req): Json<LoginReq>) -> Response {
+async fn login(
+    State(state): State<SharedState>,
+    Json(req): Json<LoginReq>,
+) -> Response {
     let usuario = sanitizar(req.usuario.trim(), 64);
     let conn = match state.db.lock() {
         Ok(c) => c,
@@ -183,9 +185,7 @@ async fn iniciar_sesion(
     let pc = sanitizar(req.pc_id.trim(), 64);
     let key = sanitizar(req.idempotency_key.trim(), 128);
     if pc.is_empty() || key.is_empty() {
-        return respuesta_error(Error::Invalido(
-            "pc_id e idempotency_key son obligatorios".into(),
-        ));
+        return respuesta_error(Error::Invalido("pc_id e idempotency_key son obligatorios".into()));
     }
     let conn = match state.db.lock() {
         Ok(c) => c,
@@ -198,11 +198,7 @@ async fn iniciar_sesion(
                     reloj.iniciar(&r.sesion.id);
                 }
             }
-            Json(IniciarSesionResp {
-                sesion: r.sesion,
-                repetida: r.repetida,
-            })
-            .into_response()
+            Json(IniciarSesionResp { sesion: r.sesion, repetida: r.repetida }).into_response()
         }
         Err(e) => respuesta_error(e),
     }
@@ -220,9 +216,7 @@ async fn finalizar_sesion(
     let sid = sanitizar(req.sesion_id.trim(), 128);
     let key = sanitizar(req.idempotency_key.trim(), 128);
     if sid.is_empty() || key.is_empty() {
-        return respuesta_error(Error::Invalido(
-            "sesion_id e idempotency_key son obligatorios".into(),
-        ));
+        return respuesta_error(Error::Invalido("sesion_id e idempotency_key son obligatorios".into()));
     }
     let conn = match state.db.lock() {
         Ok(c) => c,
@@ -356,11 +350,7 @@ async fn heartbeat(
     }
     let version = sanitizar(req.version.trim(), 32);
     match db::heartbeat_agente(&conn, &req.pc_id, &version, Utc::now()) {
-        Ok((sesion, instruccion)) => Json(HeartbeatResp {
-            sesion_activa: sesion,
-            instruccion,
-        })
-        .into_response(),
+        Ok((sesion, instruccion)) => Json(HeartbeatResp { sesion_activa: sesion, instruccion }).into_response(),
         Err(e) => respuesta_error(e),
     }
 }
@@ -410,6 +400,16 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/v1/sesiones/interrumpidas", get(interrumpidas))
         .route("/api/v1/eventos", get(eventos))
         .route("/api/v1/respaldo", post(respaldar))
+        // Cuenta de consumo por sesión (fase 6). Admin u operador.
+        .route("/api/v1/cuentas/{sesion_id}", get(cuenta_de_sesion))
+        .route("/api/v1/cuentas/{sesion_id}/cambios", get(cambios_de_cuenta))
+        .route("/api/v1/cuentas/{sesion_id}/consumos", post(agregar_consumo))
+        .route("/api/v1/consumos/{consumo_id}/corregir", post(corregir_consumo))
+        .route("/api/v1/consumos/{consumo_id}/anular", post(anular_consumo))
+        .route("/api/v1/consumos/{consumo_id}/pagar", post(marcar_consumo_pagado))
+        .route("/api/v1/consumos/{consumo_id}/revertir", post(revertir_consumo_pago))
+        .route("/api/v1/cuentas/{sesion_id}/pagos", post(registrar_pago))
+        .route("/api/v1/cuentas-pendientes", get(cuentas_pendientes))
         .with_state(state)
 }
 
@@ -436,15 +436,11 @@ async fn reconciliar(
     let sid = sanitizar(req.sesion_id.trim(), 128);
     let key = sanitizar(req.idempotency_key.trim(), 128);
     if sid.is_empty() || key.is_empty() {
-        return respuesta_error(Error::Invalido(
-            "sesion_id e idempotency_key obligatorios".into(),
-        ));
+        return respuesta_error(Error::Invalido("sesion_id e idempotency_key obligatorios".into()));
     }
     let fin = match DateTime::parse_from_rfc3339(req.fin.trim()) {
         Ok(d) => d.with_timezone(&Utc),
-        Err(_) => {
-            return respuesta_error(Error::Invalido("fin debe ser fecha RFC 3339 UTC".into()))
-        }
+        Err(_) => return respuesta_error(Error::Invalido("fin debe ser fecha RFC 3339 UTC".into())),
     };
     let conn = match state.db.lock() {
         Ok(c) => c,
@@ -514,9 +510,7 @@ async fn renombrar_pc(
         Err(_) => return respuesta_error(Error::Base("mutex".into())),
     };
     match db::renombrar_pc(&conn, &pc_id, &nombre, &usuario) {
-        Ok(()) => {
-            Json(serde_json::json!({"ok": true, "pc_id": pc_id, "nombre": nombre})).into_response()
-        }
+        Ok(()) => Json(serde_json::json!({"ok": true, "pc_id": pc_id, "nombre": nombre})).into_response(),
         Err(e) => respuesta_error(e),
     }
 }
@@ -594,6 +588,239 @@ async fn enrolar_agente(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Handlers de la cuenta de consumo por sesión (fase 6).
+// ---------------------------------------------------------------------------
+
+async fn cuenta_de_sesion(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Path(sesion_id): Path<String>,
+) -> Response {
+    if let Err(e) = exigir_admin(&state, &headers) {
+        return respuesta_error(e);
+    }
+    let sid = sanitizar(sesion_id.trim(), 128);
+    let conn = match state.db.lock() {
+        Ok(c) => c,
+        Err(_) => return respuesta_error(Error::Base("mutex".into())),
+    };
+    match dom::cuenta(&conn, &sid) {
+        Ok(c) => Json::<CuentaSesion>(c).into_response(),
+        Err(e) => respuesta_error(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct FiltroCambios {
+    consumo_id: Option<String>,
+}
+
+async fn cambios_de_cuenta(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Path(sesion_id): Path<String>,
+    Query(f): Query<FiltroCambios>,
+) -> Response {
+    if let Err(e) = exigir_admin(&state, &headers) {
+        return respuesta_error(e);
+    }
+    let sid = sanitizar(sesion_id.trim(), 128);
+    let cid = f.consumo_id.map(|c| sanitizar(c.trim(), 128));
+    let conn = match state.db.lock() {
+        Ok(c) => c,
+        Err(_) => return respuesta_error(Error::Base("mutex".into())),
+    };
+    match dom::cambios_de_sesion(&conn, &sid, cid.as_deref()) {
+        Ok(v) => Json::<Vec<CambioConsumo>>(v).into_response(),
+        Err(e) => respuesta_error(e),
+    }
+}
+
+async fn agregar_consumo(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Path(sesion_id): Path<String>,
+    Json(req): Json<AgregarConsumoReq>,
+) -> Response {
+    let (usuario, _) = match exigir_admin(&state, &headers) {
+        Ok(x) => x,
+        Err(e) => return respuesta_error(e),
+    };
+    let sid = sanitizar(sesion_id.trim(), 128);
+    if req.sesion_id.trim() != sid && !req.sesion_id.trim().is_empty() {
+        return respuesta_error(Error::Invalido(
+            "el sesion_id del cuerpo no coincide con la URL".into(),
+        ));
+    }
+    let nombre = sanitizar(req.nombre.trim(), 80);
+    let key = sanitizar(req.idempotency_key.trim(), 128);
+    let conn = match state.db.lock() {
+        Ok(c) => c,
+        Err(_) => return respuesta_error(Error::Base("mutex".into())),
+    };
+    match dom::agregar_consumo(
+        &conn,
+        &sid,
+        &nombre,
+        req.cantidad,
+        req.precio_unitario_ves,
+        &usuario,
+        &key,
+    ) {
+        Ok(r) => Json::<CuentaResp>(r).into_response(),
+        Err(e) => respuesta_error(e),
+    }
+}
+
+async fn corregir_consumo(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Path(consumo_id): Path<String>,
+    Json(req): Json<CorregirConsumoReq>,
+) -> Response {
+    let (usuario, _) = match exigir_admin(&state, &headers) {
+        Ok(x) => x,
+        Err(e) => return respuesta_error(e),
+    };
+    let cid = sanitizar(consumo_id.trim(), 128);
+    let motivo = req.motivo.as_deref().map(|m| sanitizar(m.trim(), 200));
+    let conn = match state.db.lock() {
+        Ok(c) => c,
+        Err(_) => return respuesta_error(Error::Base("mutex".into())),
+    };
+    match dom::corregir_consumo(
+        &conn,
+        &cid,
+        req.cantidad,
+        req.precio_unitario_ves,
+        &usuario,
+        motivo.as_deref(),
+    ) {
+        Ok(r) => Json::<CuentaResp>(r).into_response(),
+        Err(e) => respuesta_error(e),
+    }
+}
+
+async fn anular_consumo(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Path(consumo_id): Path<String>,
+    Json(req): Json<AnularConsumoReq>,
+) -> Response {
+    let (usuario, _) = match exigir_admin(&state, &headers) {
+        Ok(x) => x,
+        Err(e) => return respuesta_error(e),
+    };
+    let cid = sanitizar(consumo_id.trim(), 128);
+    let motivo = sanitizar(req.motivo.trim(), 200);
+    let conn = match state.db.lock() {
+        Ok(c) => c,
+        Err(_) => return respuesta_error(Error::Base("mutex".into())),
+    };
+    match dom::anular_consumo(&conn, &cid, &motivo, &usuario) {
+        Ok(r) => Json::<CuentaResp>(r).into_response(),
+        Err(e) => respuesta_error(e),
+    }
+}
+
+async fn marcar_consumo_pagado(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Path(consumo_id): Path<String>,
+    Json(req): Json<MarcarPagadoReq>,
+) -> Response {
+    let (usuario, _) = match exigir_admin(&state, &headers) {
+        Ok(x) => x,
+        Err(e) => return respuesta_error(e),
+    };
+    let cid = sanitizar(consumo_id.trim(), 128);
+    let referencia = req.referencia.as_deref().map(|r| sanitizar(r.trim(), 80));
+    let conn = match state.db.lock() {
+        Ok(c) => c,
+        Err(_) => return respuesta_error(Error::Base("mutex".into())),
+    };
+    match dom::marcar_pagado(&conn, &cid, referencia.as_deref(), &usuario) {
+        Ok(r) => Json::<CuentaResp>(r).into_response(),
+        Err(e) => respuesta_error(e),
+    }
+}
+
+async fn revertir_consumo_pago(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Path(consumo_id): Path<String>,
+    Json(req): Json<RevertirPagoReq>,
+) -> Response {
+    let (usuario, _) = match exigir_admin(&state, &headers) {
+        Ok(x) => x,
+        Err(e) => return respuesta_error(e),
+    };
+    let cid = sanitizar(consumo_id.trim(), 128);
+    let motivo = req.motivo.as_deref().map(|m| sanitizar(m.trim(), 200));
+    let conn = match state.db.lock() {
+        Ok(c) => c,
+        Err(_) => return respuesta_error(Error::Base("mutex".into())),
+    };
+    match dom::revertir_pago(&conn, &cid, motivo.as_deref(), &usuario) {
+        Ok(r) => Json::<CuentaResp>(r).into_response(),
+        Err(e) => respuesta_error(e),
+    }
+}
+
+async fn registrar_pago(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Path(sesion_id): Path<String>,
+    Json(req): Json<RegistrarPagoReq>,
+) -> Response {
+    let (usuario, _) = match exigir_admin(&state, &headers) {
+        Ok(x) => x,
+        Err(e) => return respuesta_error(e),
+    };
+    let sid = sanitizar(sesion_id.trim(), 128);
+    let referencia = req.referencia.as_deref().map(|r| sanitizar(r.trim(), 80));
+    let key = sanitizar(req.idempotency_key.trim(), 128);
+    let conn = match state.db.lock() {
+        Ok(c) => c,
+        Err(_) => return respuesta_error(Error::Base("mutex".into())),
+    };
+    match dom::registrar_pago(&conn, &sid, req.importe_ves, referencia.as_deref(), &usuario, &key) {
+        Ok(r) => Json::<CuentaResp>(r).into_response(),
+        Err(e) => respuesta_error(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct FiltroPendientes {
+    /// `true` (o ausente con `pendientes=1`) → solo con saldo pendiente.
+    pendientes: Option<String>,
+    limite: Option<usize>,
+}
+
+async fn cuentas_pendientes(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Query(f): Query<FiltroPendientes>,
+) -> Response {
+    if let Err(e) = exigir_admin(&state, &headers) {
+        return respuesta_error(e);
+    }
+    let solo_pendientes = match f.pendientes.as_deref() {
+        Some("0") | Some("false") | Some("no") => false,
+        _ => true,
+    };
+    let limite = f.limite.unwrap_or(200).clamp(1, 500);
+    let conn = match state.db.lock() {
+        Ok(c) => c,
+        Err(_) => return respuesta_error(Error::Base("mutex".into())),
+    };
+    match dom::cuentas_historicas(&conn, solo_pendientes, limite) {
+        Ok(v) => Json::<Vec<CuentaHistorial>>(v).into_response(),
+        Err(e) => respuesta_error(e),
+    }
+}
+
 /// Crea un estado de servidor con conexión a memoria (tests).
 pub fn estado_memoria(modo_inseguro: bool) -> SharedState {
     let conn = db::abrir_memoria().expect("sqlite en memoria");
@@ -619,10 +846,7 @@ mod tests {
     #[test]
     fn bearer_lee_token() {
         let mut h = HeaderMap::new();
-        h.insert(
-            axum::http::header::AUTHORIZATION,
-            "Bearer abc123".parse().unwrap(),
-        );
+        h.insert(axum::http::header::AUTHORIZATION, "Bearer abc123".parse().unwrap());
         assert_eq!(bearer(&h).as_deref(), Some("abc123"));
     }
 

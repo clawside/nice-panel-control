@@ -8,7 +8,7 @@
 
 mod cliente;
 
-use ciber_tarifa::{calcular, calcular_segundos, formatear_bs, Consumo, Tarifa};
+use ciber_tarifa::{calcular, calcular_segundos, formatear_bs, Tarifa, Consumo};
 
 /// Devuelve el consumo calculado con la tarifa real para unos minutos dados.
 /// En la fase 2 el servidor será quien llame a `calcular`; aquí solo sirve
@@ -70,62 +70,114 @@ async fn panel_probar_conexion(cfg: ConfigPanel) -> Result<ciber_protocolo::Salu
 }
 
 #[tauri::command]
-async fn panel_login(
-    cfg: ConfigPanel,
-    usuario: String,
-    password: String,
-) -> Result<ciber_protocolo::LoginResp, String> {
+async fn panel_login(cfg: ConfigPanel, usuario: String, password: String) -> Result<ciber_protocolo::LoginResp, String> {
     cliente::login(&cfg, &usuario, &password).await
 }
 
 #[tauri::command]
-async fn panel_estado(
-    cfg: ConfigPanel,
-    token: String,
-) -> Result<ciber_protocolo::EstadoResp, String> {
+async fn panel_estado(cfg: ConfigPanel, token: String) -> Result<ciber_protocolo::EstadoResp, String> {
     cliente::estado(&cfg, &token).await
 }
 
 #[tauri::command]
-async fn panel_iniciar(
-    cfg: ConfigPanel,
-    token: String,
-    pc_id: String,
-    idempotency_key: String,
-) -> Result<ciber_protocolo::IniciarSesionResp, String> {
+async fn panel_iniciar(cfg: ConfigPanel, token: String, pc_id: String, idempotency_key: String) -> Result<ciber_protocolo::IniciarSesionResp, String> {
     cliente::iniciar(&cfg, &token, &pc_id, &idempotency_key).await
 }
 
 #[tauri::command]
-async fn panel_finalizar(
-    cfg: ConfigPanel,
-    token: String,
-    sesion_id: String,
-    idempotency_key: String,
-) -> Result<ciber_protocolo::FinalizarSesionResp, String> {
+async fn panel_finalizar(cfg: ConfigPanel, token: String, sesion_id: String, idempotency_key: String) -> Result<ciber_protocolo::FinalizarSesionResp, String> {
     cliente::finalizar(&cfg, &token, &sesion_id, &idempotency_key).await
 }
 
 #[tauri::command]
-async fn panel_historial(
-    cfg: ConfigPanel,
-    token: String,
-) -> Result<Vec<ciber_protocolo::SesionHistorial>, String> {
+async fn panel_historial(cfg: ConfigPanel, token: String) -> Result<Vec<ciber_protocolo::SesionHistorial>, String> {
     cliente::historial(&cfg, &token).await
 }
 
 #[tauri::command]
-async fn panel_cambiar_tarifa(
-    cfg: ConfigPanel,
-    token: String,
-    tarifa: ciber_protocolo::TarifaDto,
-) -> Result<ciber_protocolo::TarifaDto, String> {
+async fn panel_cambiar_tarifa(cfg: ConfigPanel, token: String, tarifa: ciber_protocolo::TarifaDto) -> Result<ciber_protocolo::TarifaDto, String> {
     cliente::cambiar_tarifa(&cfg, &token, tarifa).await
 }
 
 #[tauri::command]
 async fn panel_respaldo(cfg: ConfigPanel, token: String, ruta: String) -> Result<(), String> {
     cliente::respaldar(&cfg, &token, &ruta).await
+}
+
+// ---------------------------------------------------------------------------
+// FASE 6 — cuenta de consumo por sesión (panel lateral).
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+async fn panel_cuenta(cfg: ConfigPanel, token: String, sesion_id: String) -> Result<ciber_protocolo::CuentaSesion, String> {
+    cliente::cuenta(&cfg, &token, &sesion_id).await
+}
+
+#[tauri::command]
+async fn panel_cuenta_cambios(cfg: ConfigPanel, token: String, sesion_id: String) -> Result<Vec<ciber_protocolo::CambioConsumo>, String> {
+    cliente::cambios_cuenta(&cfg, &token, &sesion_id).await
+}
+
+#[tauri::command]
+async fn panel_consumo_agregar(
+    cfg: ConfigPanel,
+    token: String,
+    sesion_id: String,
+    nombre: String,
+    cantidad: u32,
+    precio_unitario_ves: u32,
+    idempotency_key: String,
+) -> Result<ciber_protocolo::CuentaResp, String> {
+    cliente::agregar_consumo(&cfg, &token, &sesion_id, &nombre, cantidad, precio_unitario_ves, &idempotency_key).await
+}
+
+#[tauri::command]
+async fn panel_consumo_corregir(
+    cfg: ConfigPanel,
+    token: String,
+    consumo_id: String,
+    cantidad: u32,
+    precio_unitario_ves: u32,
+    motivo: Option<String>,
+) -> Result<ciber_protocolo::CuentaResp, String> {
+    cliente::corregir_consumo(&cfg, &token, &consumo_id, cantidad, precio_unitario_ves, motivo.as_deref()).await
+}
+
+#[tauri::command]
+async fn panel_consumo_anular(cfg: ConfigPanel, token: String, consumo_id: String, motivo: String) -> Result<ciber_protocolo::CuentaResp, String> {
+    cliente::anular_consumo(&cfg, &token, &consumo_id, &motivo).await
+}
+
+#[tauri::command]
+async fn panel_consumo_marcar_pagado(cfg: ConfigPanel, token: String, consumo_id: String, referencia: Option<String>) -> Result<ciber_protocolo::CuentaResp, String> {
+    cliente::marcar_pagado(&cfg, &token, &consumo_id, referencia.as_deref()).await
+}
+
+#[tauri::command]
+async fn panel_consumo_revertir_pago(cfg: ConfigPanel, token: String, consumo_id: String, motivo: Option<String>) -> Result<ciber_protocolo::CuentaResp, String> {
+    cliente::revertir_pago_linea(&cfg, &token, &consumo_id, motivo.as_deref()).await
+}
+
+#[tauri::command]
+async fn panel_cuenta_pago(
+    cfg: ConfigPanel,
+    token: String,
+    sesion_id: String,
+    importe_ves: u32,
+    referencia: Option<String>,
+    idempotency_key: String,
+) -> Result<ciber_protocolo::CuentaResp, String> {
+    cliente::registrar_pago(&cfg, &token, &sesion_id, importe_ves, referencia.as_deref(), &idempotency_key).await
+}
+
+#[tauri::command]
+async fn panel_cuentas_pendientes(
+    cfg: ConfigPanel,
+    token: String,
+    solo_pendientes: bool,
+    limite: usize,
+) -> Result<Vec<ciber_protocolo::CuentaHistorial>, String> {
+    cliente::cuentas_pendientes(&cfg, &token, solo_pendientes, limite).await
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -146,8 +198,29 @@ pub fn run() {
             panel_finalizar,
             panel_historial,
             panel_cambiar_tarifa,
-            panel_respaldo
+            panel_respaldo,
+            panel_cuenta,
+            panel_cuenta_cambios,
+            panel_consumo_agregar,
+            panel_consumo_corregir,
+            panel_consumo_anular,
+            panel_consumo_marcar_pagado,
+            panel_consumo_revertir_pago,
+            panel_cuenta_pago,
+            panel_cuentas_pendientes
         ])
         .run(tauri::generate_context!())
         .expect("error al ejecutar Nice Panel Control");
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ruta_config_termina_en_panel_json() {
+        let p = cliente::ruta_config_publica();
+        assert!(p.ends_with("panel.json"), "ruta: {p:?}");
+    }
 }

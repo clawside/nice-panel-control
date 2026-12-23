@@ -51,7 +51,25 @@ Resultados (rutas reales, el `target/` es el de la RAÍZ del workspace):
 > y publica el artefacto `nice-panel-control-windows` (instalador + 3 .exe).
 > **CI ≠ Windows 10 real**: compilar en CI no cuenta como instalarlo/probarlo.
 
-## 2. Instalación de la PC administrativa PRINCIPAL
+### Ruta rápida (1 clic): build + entorno configurado
+
+En la carpeta descomprimida, PowerShell **como administrador**:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\windows\build-y-configurar.ps1 -AdminPassword "TU-CLAVE-ADMIN"
+```
+
+Ese script, en una sola ejecución: instala los prerequisitos si faltan (Rust
+MSVC, Node LTS, VS Build Tools C++), corre las pruebas, compila el panel NSIS
+y los tres .exe, instala el panel, deja el servidor configurado en
+`C:\NicePanel` con arranque al iniciar sesión, imprime y guarda la huella TLS
+(`C:\NicePanel\huella.txt`), escribe la config del panel
+(`%APPDATA%\nice-panel-control\panel.json`), añade la regla de firewall solo
+en red privada, crea el acceso directo en el escritorio y abre el panel.
+La clave admin solo vive hasheada (Argon2id) en la base SQLite; no queda en el
+lanzador.
+
+## 2. Instalación manual (paso a paso) de la PC administrativa PRINCIPAL
 
 Es la que guarda la base SQLite y corre el servidor. Nunca expongas el puerto a
 Internet; solo red local.

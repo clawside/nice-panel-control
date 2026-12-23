@@ -80,6 +80,14 @@ function huellaReal(e: EstadoReal): string {
     cfg: e.cfg,
     conf: confirmandoReal,
     av: e.aviso,
+    // Cuenta de consumo (fase 6): abrir/cerrar el panel lateral y su contenido.
+    cuentaAbierta: e.cuentaAbierta,
+    cuenta: e.cuenta,
+    cambiosCuenta: e.cambiosCuenta.length,
+    errorCuenta: e.errorCuenta,
+    cuentasActivas: e.cuentasPorSesion,
+    cuentasPendientes: e.cuentasPendientes.length,
+    cuentaEditando: e.cuentaEditando,
   });
 }
 
@@ -262,6 +270,7 @@ document.addEventListener("click", async (ev) => {
   refrescar();
 };
 (window as unknown as Record<string, unknown>).__niceIrDemo = () => cambiarModo("demo");
+(window as unknown as Record<string, unknown>).__niceCuentaActual = () => getReal().cuenta;
 (window as unknown as Record<string, unknown>).__niceIrReal = () => cambiarModo("real");
 
 suscribir(refrescar);

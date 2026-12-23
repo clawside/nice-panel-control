@@ -16,6 +16,15 @@ import {
   hayTauri,
   panelCambiarTarifa,
   panelConfig,
+  panelConsumoAgregar,
+  panelConsumoAnular,
+  panelConsumoCorregir,
+  panelConsumoMarcarPagado,
+  panelConsumoRevertirPago,
+  panelCuenta,
+  panelCuentaCambios,
+  panelCuentaPago,
+  panelCuentasPendientes,
   panelEstado,
   panelFinalizar,
   panelGuardarConfig,
@@ -23,7 +32,11 @@ import {
   panelIniciar,
   panelLogin,
   panelProbarConexion,
+  type CambioConsumo,
   type ConfigPanel,
+  type CuentaHistorial,
+  type CuentaResp,
+  type CuentaSesion,
   type EstadoResp,
   type PcServidor,
   type SaludResp,
@@ -53,6 +66,20 @@ export interface EstadoReal {
   guardando: boolean;
   /** Último aviso de la UI. */
   aviso: string | null;
+  /** Cuenta de consumo abierta en el panel lateral (null = cerrado). */
+  cuentaAbierta: { pcId: string; sesionId: string } | null;
+  /** Última cuenta recibida del servidor para la sesión abierta. */
+  cuenta: CuentaSesion | null;
+  /** Auditoría de cambios de la cuenta abierta. */
+  cambiosCuenta: CambioConsumo[];
+  /** Último error de operación de cuenta (para mostrar en el panel lateral). */
+  errorCuenta: string | null;
+  /** Cuentas de sesiones cerradas (pendientes o historial). */
+  cuentasPendientes: CuentaHistorial[];
+  /** Línea de consumo que se está editando (corrección inline). */
+  cuentaEditando: string | null;
+  /** Resumen de cuenta por sesión activa (para la tarjeta). */
+  cuentasPorSesion: Record<string, CuentaSesion>;
 }
 
 type Oyente = () => void;
@@ -69,6 +96,13 @@ let estado: EstadoReal = {
   historial: [],
   guardando: false,
   aviso: null,
+  cuentaAbierta: null,
+  cuenta: null,
+  cambiosCuenta: [],
+  errorCuenta: null,
+  cuentasPendientes: [],
+  cuentasPorSesion: {},
+  cuentaEditando: null,
 };
 
 let sondeoTimer: number | null = null;
@@ -207,6 +241,12 @@ export async function refrescarEstado() {
       e.ultimoSondeo = Date.now();
       e.errorRed = null;
     });
+    // Resúmenes de cuenta de las sesiones activas (para la tarjeta).
+    await refrescarCuentasActivas();
+    // Si hay un panel lateral abierto, refrescarlo también.
+    if (estado.cuentaAbierta) {
+      await refrescarCuentaAbierta();
+    }
   } catch (err) {
     actualizar((e) => {
       e.errorRed = String(err);
@@ -282,6 +322,282 @@ export async function cambiarTarifaReal(t: TarifaDto): Promise<boolean> {
     });
     return false;
   }
+}
+
+
+// ---------------------------------------------------------------------------
+// Cuenta de consumo por sesión (fase 6). Todo importe viene del servidor.
+// ---------------------------------------------------------------------------
+
+function nuevaClaveConsumo(prefix = "c"): string {
+  return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+/** Carga (o refresca) el resumen de cuenta de las sesiones activas. */
+export async function refrescarCuentasActivas() {
+  const token = estado.token;
+  const pcs = estado.estado?.pcs ?? [];
+  if (!token) return;
+  const activas = pcs.filter((p) => p.sesion_activa != null);
+  const porSesion: Record<string, CuentaSesion> = {};
+  for (const pc of activas) {
+    const s = pc.sesion_activa!;
+    try {
+      porSesion[s.id] = await panelCuenta(estado.cfg, token, s.id);
+    } catch {
+      // Si falla una, se conserva la última foto para esa sesión.
+      if (estado.cuentasPorSesion[s.id]) porSesion[s.id] = estado.cuentasPorSesion[s.id];
+    }
+  }
+  actualizar((e) => {
+    e.cuentasPorSesion = porSesion;
+  });
+}
+
+/** Abre el panel lateral de cuenta de una PC (debe tener sesión activa). */
+export async function abrirCuenta(pcId: string): Promise<boolean> {
+  const token = estado.token;
+  const pc = estado.estado?.pcs.find((p) => p.id === pcId);
+  const sesion = pc?.sesion_activa;
+  if (!token || !sesion) return false;
+  try {
+    const c = await panelCuenta(estado.cfg, token, sesion.id);
+    const cambios = await panelCuentaCambios(estado.cfg, token, sesion.id);
+    actualizar((e) => {
+      e.cuentaAbierta = { pcId, sesionId: sesion.id };
+      e.cuenta = c;
+      e.cambiosCuenta = cambios;
+      e.errorCuenta = null;
+    });
+    return true;
+  } catch (err) {
+    actualizar((e) => {
+      e.errorCuenta = String(err);
+    });
+    return false;
+  }
+}
+
+/** Tras finalizar la sesión: abre el panel lateral con la cuenta congelada
+ *  (resumen del cierre: tiempo, productos, saldo final a cobrar en Saint). */
+export async function abrirCuentaCerrada(pcId: string, sesionId: string): Promise<boolean> {
+  const token = estado.token;
+  if (!token) return false;
+  try {
+    const c = await panelCuenta(estado.cfg, token, sesionId);
+    const cambios = await panelCuentaCambios(estado.cfg, token, sesionId);
+    actualizar((e) => {
+      e.cuentaAbierta = { pcId, sesionId };
+      e.cuenta = c;
+      e.cambiosCuenta = cambios;
+      e.errorCuenta = null;
+    });
+    return true;
+  } catch (err) {
+    actualizar((e) => {
+      e.errorCuenta = String(err);
+    });
+    return false;
+  }
+}
+
+/** Cierra el panel lateral. */
+export function cerrarCuenta() {
+  actualizar((e) => {
+    e.cuentaAbierta = null;
+    e.cuenta = null;
+    e.cambiosCuenta = [];
+    e.errorCuenta = null;
+    e.cuentaEditando = null;
+  });
+}
+
+/** Marca una línea de consumo como "en edición" (corrección inline). */
+export function editarConsumo(consumoId: string | null) {
+  actualizar((e) => {
+    e.cuentaEditando = consumoId;
+  });
+}
+
+/** Refresca la cuenta abierta y su auditoría. */
+export async function refrescarCuentaAbierta() {
+  const token = estado.token;
+  const abierta = estado.cuentaAbierta;
+  if (!token || !abierta) return;
+  try {
+    const c = await panelCuenta(estado.cfg, token, abierta.sesionId);
+    const cambios = await panelCuentaCambios(estado.cfg, token, abierta.sesionId);
+    actualizar((e) => {
+      e.cuenta = c;
+      e.cambiosCuenta = cambios;
+      e.errorCuenta = null;
+      e.cuentasPorSesion = { ...e.cuentasPorSesion, [abierta.sesionId]: c };
+    });
+  } catch (err) {
+    actualizar((e) => {
+      e.errorCuenta = String(err);
+    });
+  }
+}
+
+function aplicarCuenta(r: CuentaResp, sesionId: string) {
+  actualizar((e) => {
+    e.cuenta = r.cuenta;
+    e.errorCuenta = null;
+    e.cuentasPorSesion = { ...e.cuentasPorSesion, [sesionId]: r.cuenta };
+  });
+}
+
+/** Agrega un producto/servicio a la cuenta abierta. */
+export async function agregarConsumo(
+  nombre: string,
+  cantidad: number,
+  precioUnitarioVes: number,
+): Promise<boolean> {
+  const token = estado.token;
+  const abierta = estado.cuentaAbierta;
+  if (!token || !abierta) return false;
+  try {
+    const r = await panelConsumoAgregar(
+      estado.cfg,
+      token,
+      abierta.sesionId,
+      nombre,
+      cantidad,
+      precioUnitarioVes,
+      nuevaClaveConsumo("add"),
+    );
+    aplicarCuenta(r, abierta.sesionId);
+    await refrescarCuentaAbierta();
+    return true;
+  } catch (err) {
+    actualizar((e) => {
+      e.errorCuenta = String(err);
+    });
+    return false;
+  }
+}
+
+/** Corrige cantidad/precio de una línea (queda en auditoría). */
+export async function corregirConsumo(
+  consumoId: string,
+  cantidad: number,
+  precioUnitarioVes: number,
+  motivo: string | null,
+): Promise<boolean> {
+  const token = estado.token;
+  const abierta = estado.cuentaAbierta;
+  if (!token || !abierta) return false;
+  try {
+    const r = await panelConsumoCorregir(estado.cfg, token, consumoId, cantidad, precioUnitarioVes, motivo);
+    aplicarCuenta(r, abierta.sesionId);
+    await refrescarCuentaAbierta();
+    return true;
+  } catch (err) {
+    actualizar((e) => {
+      e.errorCuenta = String(err);
+    });
+    return false;
+  }
+}
+
+/** Anula una línea (no se borra; queda en auditoría). */
+export async function anularConsumo(consumoId: string, motivo: string): Promise<boolean> {
+  const token = estado.token;
+  const abierta = estado.cuentaAbierta;
+  if (!token || !abierta) return false;
+  try {
+    const r = await panelConsumoAnular(estado.cfg, token, consumoId, motivo);
+    aplicarCuenta(r, abierta.sesionId);
+    await refrescarCuentaAbierta();
+    return true;
+  } catch (err) {
+    actualizar((e) => {
+      e.errorCuenta = String(err);
+    });
+    return false;
+  }
+}
+
+/** Marca una línea como pagada en Saint (registra operador y fecha). */
+export async function marcarPagado(consumoId: string, referencia: string | null): Promise<boolean> {
+  const token = estado.token;
+  const abierta = estado.cuentaAbierta;
+  if (!token || !abierta) return false;
+  try {
+    const r = await panelConsumoMarcarPagado(estado.cfg, token, consumoId, referencia);
+    aplicarCuenta(r, abierta.sesionId);
+    await refrescarCuentaAbierta();
+    return true;
+  } catch (err) {
+    actualizar((e) => {
+      e.errorCuenta = String(err);
+    });
+    return false;
+  }
+}
+
+/** Revierte el pago de una línea. */
+export async function revertirPagoLinea(consumoId: string, motivo: string | null): Promise<boolean> {
+  const token = estado.token;
+  const abierta = estado.cuentaAbierta;
+  if (!token || !abierta) return false;
+  try {
+    const r = await panelConsumoRevertirPago(estado.cfg, token, consumoId, motivo);
+    aplicarCuenta(r, abierta.sesionId);
+    await refrescarCuentaAbierta();
+    return true;
+  } catch (err) {
+    actualizar((e) => {
+      e.errorCuenta = String(err);
+    });
+    return false;
+  }
+}
+
+/** Registra un pago manual (cobrado en Saint) sobre el saldo de la sesión. */
+export async function registrarPagoCuenta(
+  sesionId: string,
+  importeVes: number,
+  referencia: string | null,
+): Promise<boolean> {
+  const token = estado.token;
+  if (!token) return false;
+  try {
+    const r = await panelCuentaPago(estado.cfg, token, sesionId, importeVes, referencia, nuevaClaveConsumo("pago"));
+    aplicarCuenta(r, sesionId);
+    if (estado.cuentaAbierta?.sesionId === sesionId) await refrescarCuentaAbierta();
+    else actualizar((e) => {
+      e.cuentasPorSesion = { ...e.cuentasPorSesion, [sesionId]: r.cuenta };
+    });
+    return true;
+  } catch (err) {
+    actualizar((e) => {
+      e.errorCuenta = String(err);
+    });
+    return false;
+  }
+}
+
+/** Carga cuentas de sesiones cerradas (pendientes o historial). */
+export async function cargarCuentasPendientes(soloPendientes = true) {
+  const token = estado.token;
+  if (!token) return;
+  try {
+    const v = await panelCuentasPendientes(estado.cfg, token, soloPendientes, 200);
+    actualizar((e) => {
+      e.cuentasPendientes = v;
+    });
+  } catch (err) {
+    actualizar((e) => {
+      e.errorRed = String(err);
+    });
+  }
+}
+
+/** Detiene o reanuda el sondeo de cuentas activas (bajo costo). */
+export function cuentaResumenDeSesion(sesionId: string): CuentaSesion | null {
+  return estado.cuentasPorSesion[sesionId] ?? null;
 }
 
 function nuevaClave(): string {

@@ -9,6 +9,7 @@
 
 import type { EstadoReal } from "../lib/real";
 import {
+  abrirCuenta,
   entrar,
   estadoPcReal,
   finalizarEnPc,
@@ -20,6 +21,7 @@ import {
   segundosDesde,
   salir,
 } from "../lib/real";
+import { htmlPanelCuenta, montarPanelCuenta } from "./cuenta-panel";
 import { formatearCronometro, formatearBs } from "../lib/tarifa";
 import { icono } from "../lib/iconos";
 import { escapar, toast } from "../lib/avisos";
@@ -94,7 +96,13 @@ function tarjetaConexion(e: EstadoReal): string {
     </section>`;
 }
 
-function tarjetaPc(pc: PcServidor, tarifa: TarifaDto, e: EstadoReal, confirmando: string | null): string {
+function tarjetaPc(
+  pc: PcServidor,
+  tarifa: TarifaDto,
+  e: EstadoReal,
+  confirmando: string | null,
+  cuentaAbiertaPc: string | null,
+): string {
   const est = estadoPcReal(pc);
   const sesion = pc.sesion_activa;
   const activa = (est === "en_uso" || est === "interrumpida") && sesion != null;
@@ -139,6 +147,19 @@ function tarjetaPc(pc: PcServidor, tarifa: TarifaDto, e: EstadoReal, confirmando
         <span class="chip">${icono("reloj", 12)} Tolerancia ${tarifa.tolerancia_min} min</span>
         ${tieneSesion ? `<span class="chip">${icono("rayo", 12)} ${sesion?.bloques ?? 0} ${(sesion?.bloques ?? 0) === 1 ? "bloque" : "bloques"}</span>` : ""}
       </div>
+      ${
+        sesion
+          ? (() => {
+              const ct = e.cuentasPorSesion[sesion.id];
+              if (!ct) return "";
+              const saldoTxt = ct.saldo_pendiente_ves > 0 ? `Saldo ${formatearBs(ct.saldo_pendiente_ves)}` : "Saldada";
+              return `<div class="consumo-indicador ${ct.saldo_pendiente_ves > 0 ? "pendiente" : "saldada"}" data-consumo-indicador="${escapar(pc.id)}" title="Resumen de la cuenta de consumo de esta sesión">
+                <span class="ci-item">${icono("lista", 12)} ${escapar(ct.resumen)}</span>
+                <span class="ci-saldo">${icono(ct.saldo_pendiente_ves > 0 ? "dinero" : "check", 12)} ${escapar(saldoTxt)}</span>
+              </div>`;
+            })()
+          : ""
+      }
       <div class="pc-acciones">
         ${
           est === "disponible"
@@ -147,8 +168,11 @@ function tarjetaPc(pc: PcServidor, tarifa: TarifaDto, e: EstadoReal, confirmando
         }
         ${
           est === "en_uso" && sesion
-            ? `<button class="btn btn-peligro btn-ancho" data-accion="finalizar-real" data-pc="${escapar(pc.id)}">${icono("cuadrado", 14)} Finalizar</button>`
-            : ""
+            ? `<button class="btn btn-secundario" data-accion="abrir-cuenta" data-pc="${escapar(pc.id)}" aria-expanded="${cuentaAbiertaPc === pc.id}">${icono("lista", 13)} Cuenta de consumo</button>
+               <button class="btn btn-peligro btn-ancho" data-accion="finalizar-real" data-pc="${escapar(pc.id)}">${icono("cuadrado", 14)} Finalizar</button>`
+            : est === "interrumpida" && sesion
+              ? `<button class="btn btn-secundario" data-accion="abrir-cuenta" data-pc="${escapar(pc.id)}">${icono("lista", 13)} Cuenta de consumo</button>`
+              : ""
         }
         ${
           est === "desconectada"
@@ -197,7 +221,7 @@ export function crearVistaPanelReal(e: EstadoReal, confirmando: string | null): 
               <span class="modal-icono">${icono("alerta", 18)}</span>
               <div>
                 <h3 id="modal-titulo">¿Finalizar la sesión de ${escapar(pc.nombre)}?</h3>
-                <p class="modal-desc">El servidor calculará el importe definitivo y cerrará la sesión. Después aparecerá en el historial para cobrarlo en Saint.</p>
+                <p class="modal-desc">El servidor detiene el tiempo y calcula el importe definitivo. La cuenta de consumo queda congelada y el saldo se cobra manualmente en Saint.</p>
               </div>
             </div>
             <div class="modal-resumen">
@@ -205,6 +229,20 @@ export function crearVistaPanelReal(e: EstadoReal, confirmando: string | null): 
               <span>Bloques (según servidor)</span><span class="der">${s.bloques}</span>
               <span>Importe estimado del servidor</span><span class="der">${formatearBs(s.importe_ves)}</span>
             </div>
+            ${
+              (() => {
+                const ct = e.cuentasPorSesion[s.id];
+                if (!ct) return "";
+                return `<div class="modal-resumen modal-desglose">
+                  <span>Tiempo de uso</span><span class="der">${formatearCronometro(ct.duracion_acreditada_seg * 1000)}</span>
+                  <span>Importe del cyber</span><span class="der">${formatearBs(ct.importe_tiempo_ves)}</span>
+                  <span>Productos vigentes (${ct.productos_vigentes})</span><span class="der">${formatearBs(ct.subtotal_productos_ves)}</span>
+                  <span class="total-fila">Total</span><span class="der total-fila">${formatearBs(ct.total_ves)}</span>
+                  <span>Pagado en Saint</span><span class="der">− ${formatearBs(ct.pagado_ves)}</span>
+                  <span class="saldo-fila">Saldo a cobrar (manual en Saint)</span><span class="der saldo-fila">${formatearBs(ct.saldo_pendiente_ves)}</span>
+                </div>`;
+              })()
+            }
             <div class="modal-acciones">
               <button class="btn btn-secundario" data-accion="modal-cancelar">Cancelar</button>
               <button class="btn btn-peligro" data-accion="modal-confirmar-real" data-pc="${escapar(pc.id)}">${icono("check", 14)} Finalizar sesión</button>
@@ -227,8 +265,29 @@ export function crearVistaPanelReal(e: EstadoReal, confirmando: string | null): 
         <div class="tarjeta-resumen"><span class="icono-caja ambar">${icono("dinero", 16)}</span><div><div class="rotulo">En curso (según servidor)</div><div class="valor">${formatearBs(totalEnCurso)}</div></div></div>
       </section>
       <section class="pc-grid" aria-label="Computadoras">
-        ${pcs.map((pc) => tarjetaPc(pc, tarifa, e, confirmando)).join("")}
+        ${pcs.map((pc) => tarjetaPc(pc, tarifa, e, confirmando, e.cuentaAbierta?.pcId ?? null)).join("")}
       </section>
+      ${
+        e.cuentaAbierta
+          ? `<div class="panel-lateral-fondo" data-cuenta-fondo>
+              <aside class="panel-lateral" role="dialog" aria-modal="true" aria-label="Cuenta de consumo" data-cuenta-panel>
+                ${htmlPanelCuenta(
+                  {
+                    cuenta: e.cuenta,
+                    cambios: e.cambiosCuenta,
+                    error: e.errorCuenta,
+                    pcNombre:
+                      pcs.find((p) => p.id === e.cuentaAbierta?.pcId)?.nombre ?? e.cuentaAbierta.pcId,
+                    editando: e.cuentaEditando,
+                  },
+                  e.cuenta?.estado_sesion === "cerrada" ||
+                    e.cuenta?.estado_sesion === "reconciliada" ||
+                    e.cuenta?.estado_sesion === "anulada",
+                )}
+              </aside>
+            </div>`
+          : ""
+      }
       ${modal}`;
   }
 
@@ -286,12 +345,23 @@ export function crearVistaPanelReal(e: EstadoReal, confirmando: string | null): 
         return;
       }
       if (accion === "modal-confirmar-real" && pcId) {
+        const cuentaAntes = e.estado?.pcs.find((p) => p.id === pcId)?.sesion_activa?.id ?? null;
         (window as unknown as { __niceConfirmar?: (id: string | null) => void }).__niceConfirmar?.(null);
         const r = await finalizarEnPc(pcId);
         if (r) {
           toast(`Sesión de ${pcId} finalizada: ${formatearBs(r.importe)} (${r.bloques} ${r.bloques === 1 ? "bloque" : "bloques"})`);
           void refrescarHistorial();
+          // Cierre: presentar el resumen con desglose y saldo final a cobrar en Saint.
+          if (cuentaAntes) {
+            const m = await import("../lib/real");
+            void m.abrirCuentaCerrada(pcId, cuentaAntes);
+          }
         } else toast("No se pudo finalizar la sesión", "info");
+        return;
+      }
+      if (accion === "abrir-cuenta" && pcId) {
+        const ok = await abrirCuenta(pcId);
+        if (!ok) toast("No se pudo leer la cuenta del servidor", "info");
         return;
       }
       if (accion === "copiar-monto" && pcId) {
@@ -311,6 +381,68 @@ export function crearVistaPanelReal(e: EstadoReal, confirmando: string | null): 
     };
     raiz.addEventListener("click", alClic);
     manejadores.push(() => raiz.removeEventListener("click", alClic));
+
+    // Panel lateral de cuenta (se re-monta cada vez que se vuelve a pintar).
+    const panel = raiz.querySelector<HTMLElement>("[data-cuenta-panel]");
+    if (panel) {
+      const quitar = montarPanelCuenta(panel, {
+        alCerrar: () => {
+          void import("../lib/real").then((m) => m.cerrarCuenta());
+        },
+        alEditarLinea: (consumoId) => {
+          void import("../lib/real").then((m) => m.editarConsumo(consumoId));
+        },
+        alCancelarEdicion: () => {
+          void import("../lib/real").then((m) => m.editarConsumo(null));
+        },
+        alAgregar: async (nombre, cantidad, precio) => {
+          const m = await import("../lib/real");
+          const ok = await m.agregarConsumo(nombre, cantidad, precio);
+          if (ok) toast(`Producto agregado: ${nombre}`);
+          else toast("No se pudo agregar el producto", "info");
+        },
+        alEditar: async (consumoId, cantidad, precio, motivo) => {
+          const m = await import("../lib/real");
+          const ok = await m.corregirConsumo(consumoId, cantidad, precio, motivo);
+          m.editarConsumo(null);
+          if (ok) toast("Corrección guardada (queda en auditoría)");
+          else toast("No se pudo corregir la línea", "info");
+        },
+        alAnular: async (consumoId) => {
+          const motivo = window.prompt("Motivo de la anulación (obligatorio):", "");
+          if (!motivo || !motivo.trim()) return;
+          const m = await import("../lib/real");
+          const ok = await m.anularConsumo(consumoId, motivo.trim());
+          if (ok) toast("Línea anulada (no se borra del historial)");
+          else toast("No se pudo anular la línea", "info");
+        },
+        alPagarLinea: async (consumoId) => {
+          const referencia = window.prompt("Referencia de Saint (opcional):", "");
+          if (referencia === null) return;
+          const m = await import("../lib/real");
+          const ok = await m.marcarPagado(consumoId, referencia.trim() || null);
+          if (ok) toast("Línea marcada como pagada en Saint");
+          else toast("No se pudo marcar como pagada", "info");
+        },
+        alRevertir: async (consumoId) => {
+          const motivo = window.prompt("Motivo para revertir el pago (opcional):", "");
+          if (motivo === null) return;
+          const m = await import("../lib/real");
+          const ok = await m.revertirPagoLinea(consumoId, motivo.trim() || null);
+          if (ok) toast("Pago revertido (registrado en auditoría)");
+          else toast("No se pudo revertir el pago", "info");
+        },
+        alRegistrarPago: async (importe, referencia) => {
+          const abierta = e.cuentaAbierta;
+          if (!abierta) return;
+          const m = await import("../lib/real");
+          const ok = await m.registrarPagoCuenta(abierta.sesionId, importe, referencia);
+          if (ok) toast(`Pago de ${formatearBs(importe)} registrado`);
+          else toast("No se pudo registrar el pago (revisa el saldo pendiente)", "info");
+        },
+      });
+      manejadores.push(quitar);
+    }
   }
 
   function tick(raiz: HTMLElement) {

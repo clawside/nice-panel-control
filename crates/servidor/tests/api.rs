@@ -535,6 +535,7 @@ async fn acreditacion_ignora_pc_sin_latido() {
     );
 }
 
+
 #[tokio::test]
 async fn enrolar_agente() {
     let state = estado_memoria(true);
@@ -544,82 +545,210 @@ async fn enrolar_agente() {
         db::asegurar_pc(&conn, "PC-02", "PC-02").unwrap();
         auth::crear_usuario(&conn, "admin", "clave-fuerte-1", "admin").unwrap();
     }
-    let (_, v) = enviar(
-        &app,
-        "POST",
-        "/api/v1/auth/login",
-        None,
-        Some(serde_json::json!({"usuario":"admin","password":"clave-fuerte-1"})),
-    )
-    .await;
+    let (_, v) = enviar(&app, "POST", "/api/v1/auth/login", None,
+        Some(serde_json::json!({"usuario":"admin","password":"clave-fuerte-1"}))).await;
     let token = v["token"].as_str().unwrap().to_string();
 
     // Admin enrola PC-02: recibe un token nuevo.
-    let (st, v) = enviar(
-        &app,
-        "POST",
-        "/api/v1/agente/enrolar",
-        Some(&token),
-        Some(serde_json::json!({"pc_id":"PC-02"})),
-    )
-    .await;
+    let (st, v) = enviar(&app, "POST", "/api/v1/agente/enrolar", Some(&token),
+        Some(serde_json::json!({"pc_id":"PC-02"}))).await;
     assert_eq!(st, StatusCode::OK, "{v}");
     let tok_agente = v["token"].as_str().unwrap().to_string();
     assert!(!tok_agente.is_empty());
     assert_ne!(tok_agente, token);
 
     // El token de agente sirve para heartbeat de su PC y no como admin.
-    let hb = serde_json::to_value(HeartbeatAgente {
-        pc_id: "PC-02".into(),
-        version: "0.1".into(),
-        sesion_local: None,
-    })
-    .unwrap();
-    let (st, _) = enviar(
-        &app,
-        "POST",
-        "/api/v1/agente/heartbeat",
-        Some(&tok_agente),
-        Some(hb),
-    )
-    .await;
+    let hb = serde_json::to_value(HeartbeatAgente { pc_id: "PC-02".into(), version: "0.1".into(), sesion_local: None }).unwrap();
+    let (st, _) = enviar(&app, "POST", "/api/v1/agente/heartbeat", Some(&tok_agente), Some(hb)).await;
     assert_eq!(st, StatusCode::OK);
     let (st, _) = enviar(&app, "GET", "/api/v1/estado", Some(&tok_agente), None).await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
     // Re-enrolar invalida el token anterior.
-    let (st, v) = enviar(
-        &app,
-        "POST",
-        "/api/v1/agente/enrolar",
-        Some(&token),
-        Some(serde_json::json!({"pc_id":"PC-02"})),
-    )
-    .await;
+    let (st, v) = enviar(&app, "POST", "/api/v1/agente/enrolar", Some(&token),
+        Some(serde_json::json!({"pc_id":"PC-02"}))).await;
     assert_eq!(st, StatusCode::OK);
     let tok2 = v["token"].as_str().unwrap().to_string();
     assert_ne!(tok2, tok_agente);
-    let hb2 = serde_json::to_value(HeartbeatAgente {
-        pc_id: "PC-02".into(),
-        version: "0.1".into(),
-        sesion_local: None,
-    })
-    .unwrap();
-    let (st, _) = enviar(
-        &app,
+    let hb2 = serde_json::to_value(HeartbeatAgente { pc_id: "PC-02".into(), version: "0.1".into(), sesion_local: None }).unwrap();
+    let (st, _) = enviar(&app, "POST", "/api/v1/agente/heartbeat", Some(&tok_agente), Some(hb2.clone())).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let (st, _) = enviar(&app, "POST", "/api/v1/agente/heartbeat", Some(&tok2), Some(hb2)).await;
+    assert_eq!(st, StatusCode::OK);
+}
+
+// ===========================================================================
+// Cuenta de consumo por sesión (fase 6) — integración HTTP completa.
+// ===========================================================================
+
+async fn sesion_activa(app: &axum::Router, token: &str, pc: &str, key: &str) -> String {
+    let (st, v) = enviar(
+        app,
         "POST",
-        "/api/v1/agente/heartbeat",
-        Some(&tok_agente),
-        Some(hb2.clone()),
+        "/api/v1/sesiones/iniciar",
+        Some(token),
+        Some(
+            serde_json::to_value(IniciarSesionReq {
+                pc_id: pc.to_string(),
+                idempotency_key: key.to_string(),
+            })
+            .unwrap(),
+        ),
     )
     .await;
-    assert_eq!(st, StatusCode::UNAUTHORIZED);
-    let (st, _) = enviar(
+    assert_eq!(st, StatusCode::OK, "iniciar: {v}");
+    v["sesion"]["id"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn consumos_flujo_completo_http() {
+    let (app, token) = app_con_admin().await;
+    let sid = sesion_activa(&app, &token, "PC-01", "c-1").await;
+
+    // agregar dos productos
+    let (st, v) = enviar(
         &app,
         "POST",
-        "/api/v1/agente/heartbeat",
-        Some(&tok2),
-        Some(hb2),
+        &format!("/api/v1/cuentas/{sid}/consumos"),
+        Some(&token),
+        Some(serde_json::json!({"nombre":"Agua","cantidad":2,"precio_unitario_ves":50,"idempotency_key":"c-1-a"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["cuenta"]["subtotal_productos_ves"], 100);
+    assert_eq!(v["cuenta"]["total_ves"], 350);
+    let c1 = v["cuenta"]["consumos"][0]["id"].as_str().unwrap().to_string();
+
+    let (st, v) = enviar(
+        &app,
+        "POST",
+        &format!("/api/v1/cuentas/{sid}/consumos"),
+        Some(&token),
+        Some(serde_json::json!({"nombre":"Impresión","cantidad":1,"precio_unitario_ves":30,"idempotency_key":"c-1-b"})),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
+    assert_eq!(v["cuenta"]["subtotal_productos_ves"], 130);
+    assert_eq!(v["cuenta"]["total_ves"], 380);
+    assert_eq!(v["cuenta"]["resumen"], "2 productos · Bs. 130");
+
+    // repetir con la misma clave → repetida, sin duplicar
+    let (st, v) = enviar(
+        &app,
+        "POST",
+        &format!("/api/v1/cuentas/{sid}/consumos"),
+        Some(&token),
+        Some(serde_json::json!({"nombre":"Agua","cantidad":2,"precio_unitario_ves":50,"idempotency_key":"c-1-a"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(v["repetida"], true);
+    assert_eq!(v["cuenta"]["consumos"].as_array().unwrap().len(), 2);
+
+    // corregir cantidad → auditoría
+    let (st, v) = enviar(
+        &app,
+        "POST",
+        &format!("/api/v1/consumos/{c1}/corregir"),
+        Some(&token),
+        Some(serde_json::json!({"cantidad":3,"precio_unitario_ves":50,"motivo":"faltó una"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["cuenta"]["subtotal_productos_ves"], 180);
+    assert_eq!(v["cuenta"]["total_ves"], 430);
+
+    let (st, v) = enviar(&app, "GET", &format!("/api/v1/cuentas/{sid}/cambios"), Some(&token), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(v.as_array().unwrap().len(), 3);
+
+    // pago externo de un producto + pago parcial de cuenta
+    let (st, v) = enviar(
+        &app,
+        "POST",
+        &format!("/api/v1/consumos/{c1}/pagar"),
+        Some(&token),
+        Some(serde_json::json!({"referencia":"SAN-1"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["cuenta"]["pagado_ves"], 150);
+    assert_eq!(v["cuenta"]["saldo_pendiente_ves"], 280);
+
+    let (st, v) = enviar(
+        &app,
+        "POST",
+        &format!("/api/v1/cuentas/{sid}/pagos"),
+        Some(&token),
+        Some(serde_json::json!({"importe_ves":280,"referencia":"R-2","idempotency_key":"p-1"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["cuenta"]["saldo_pendiente_ves"], 0);
+
+    // otra caja insiste con el mismo saldo → conflicto (no doble cobro)
+    let (st, _) = enviar(
+        &app,
+        "POST",
+        &format!("/api/v1/cuentas/{sid}/pagos"),
+        Some(&token),
+        Some(serde_json::json!({"importe_ves":280,"referencia":"R-3","idempotency_key":"p-2"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    // finalizar con saldo (agregamos un producto más antes)
+    let (st, _) = enviar(
+        &app,
+        "POST",
+        &format!("/api/v1/cuentas/{sid}/consumos"),
+        Some(&token),
+        Some(serde_json::json!({"nombre":"Snack","cantidad":1,"precio_unitario_ves":70,"idempotency_key":"c-1-c"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, v) = enviar(
+        &app,
+        "POST",
+        "/api/v1/sesiones/finalizar",
+        Some(&token),
+        Some(serde_json::json!({"sesion_id":sid,"idempotency_key":"fin-1"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+
+    // la cuenta sigue: total 500 (250 + 180 + 70), pagado 430, saldo 70
+    let (st, v) = enviar(&app, "GET", &format!("/api/v1/cuentas/{sid}"), Some(&token), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(v["total_ves"], 500);
+    assert_eq!(v["saldo_pendiente_ves"], 70);
+    assert_eq!(v["estado_sesion"], "cerrada");
+
+    // pendientes lo lista
+    let (st, v) = enviar(&app, "GET", "/api/v1/cuentas-pendientes", Some(&token), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let fila = v.as_array().unwrap().iter().find(|x| x["sesion_id"] == sid.as_str()).unwrap();
+    assert_eq!(fila["saldo_pendiente_ves"], 70);
+
+    // nueva sesión en la misma PC: sin arrastrar consumos
+    let sid2 = sesion_activa(&app, &token, "PC-01", "c-2").await;
+    let (st, v) = enviar(&app, "GET", &format!("/api/v1/cuentas/{sid2}"), Some(&token), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(v["consumos"].as_array().unwrap().len(), 0);
+    assert_eq!(v["total_ves"], 250);
+    assert_eq!(v["saldo_pendiente_ves"], 250);
+}
+
+#[tokio::test]
+async fn consumos_requieren_token_y_persistencia() {
+    let state = estado_memoria(true);
+    {
+        let conn = state.db.lock().unwrap();
+        db::asegurar_pc(&conn, "PC-01", "PC-01").unwrap();
+        auth::crear_usuario(&conn, "admin", "clave-fuerte-1", "admin").unwrap();
+    }
+    let app = router(state);
+    let (st, _) = enviar(&app, "GET", "/api/v1/cuentas-pendientes", None, None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let (st, _) = enviar(&app, "GET", "/api/v1/cuentas/ses-nope", Some("basura"), None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
 }

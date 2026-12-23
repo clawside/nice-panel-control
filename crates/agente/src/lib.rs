@@ -16,6 +16,7 @@
 //!   `DOCS/AGENTE-WINDOWS.md` y se activa por configuración; en Linux (desarrollo)
 //!   el "bloqueo" es un estado lógico que se registra en log.
 
+pub mod bloqueo;
 pub mod tls;
 
 use serde::{Deserialize, Serialize};
@@ -116,10 +117,7 @@ impl Nucleo {
     /// lo ordena explícitamente tras reconectar). El agente nunca inicia por
     /// su cuenta: solo obedece instrucciones.
     pub fn debe_bloquear(&self) -> bool {
-        matches!(
-            self.ultima_instruccion,
-            Instruccion::IniciarSesion | Instruccion::Bloquear
-        )
+        matches!(self.ultima_instruccion, Instruccion::IniciarSesion | Instruccion::Bloquear)
     }
 }
 

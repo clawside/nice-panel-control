@@ -87,6 +87,89 @@ export interface SesionHistorial {
   estado: "cerrada" | "interrumpida" | "reconciliada" | "anulada" | "activa";
 }
 
+// --- Cuenta de consumo por sesión (fase 6) -------------------------------
+
+export type EstadoConsumo = "pendiente" | "pagado" | "anulado";
+
+export interface Consumo {
+  id: string;
+  sesion_id: string;
+  nombre: string;
+  cantidad: number;
+  precio_unitario_ves: number;
+  importe_ves: number;
+  estado: EstadoConsumo;
+  pagado_en: string | null;
+  pagado_por: string | null;
+  referencia: string | null;
+  agregado_por: string;
+  agregado_en: string;
+  actualizado_en: string;
+  anulado_en: string | null;
+  anulado_por: string | null;
+  motivo_anulacion: string | null;
+}
+
+export interface CambioConsumo {
+  id: number;
+  consumo_id: string;
+  sesion_id: string;
+  ts: string;
+  operador: string;
+  accion: string;
+  antes: string | null;
+  despues: string | null;
+  detalle: string | null;
+}
+
+export interface PagoSesion {
+  id: string;
+  sesion_id: string;
+  importe_ves: number;
+  referencia: string | null;
+  registrado_por: string;
+  registrado_en: string;
+}
+
+export interface CuentaSesion {
+  sesion_id: string;
+  pc_id: string;
+  estado_sesion: SesionHistorial["estado"];
+  inicio: string;
+  fin: string | null;
+  duracion_acreditada_seg: number;
+  importe_tiempo_ves: number;
+  consumos: Consumo[];
+  subtotal_productos_ves: number;
+  total_ves: number;
+  pagado_ves: number;
+  pagos: PagoSesion[];
+  saldo_pendiente_ves: number;
+  productos_vigentes: number;
+  resumen: string;
+}
+
+export interface CuentaResp {
+  cuenta: CuentaSesion;
+  repetida: boolean;
+}
+
+export interface CuentaHistorial {
+  sesion_id: string;
+  pc_id: string;
+  pc_nombre: string;
+  inicio: string;
+  fin: string | null;
+  duracion_acreditada_seg: number;
+  importe_tiempo_ves: number;
+  subtotal_productos_ves: number;
+  total_ves: number;
+  pagado_ves: number;
+  saldo_pendiente_ves: number;
+  productos_vigentes: number;
+  estado_sesion: SesionHistorial["estado"];
+}
+
 export interface ConfigPanel {
   servidor: string;
   huella_cert: string;
@@ -117,3 +200,66 @@ export const panelFinalizar = (cfg: ConfigPanel, token: string, sesionId: string
 export const panelHistorial = (cfg: ConfigPanel, token: string) => invocar<SesionHistorial[]>("panel_historial", { cfg, token });
 export const panelCambiarTarifa = (cfg: ConfigPanel, token: string, tarifa: TarifaDto) =>
   invocar<TarifaDto>("panel_cambiar_tarifa", { cfg, token, tarifa });
+
+export const panelCuenta = (cfg: ConfigPanel, token: string, sesionId: string) =>
+  invocar<CuentaSesion>("panel_cuenta", { cfg, token, sesionId });
+export const panelCuentaCambios = (cfg: ConfigPanel, token: string, sesionId: string) =>
+  invocar<CambioConsumo[]>("panel_cuenta_cambios", { cfg, token, sesionId });
+export const panelConsumoAgregar = (
+  cfg: ConfigPanel,
+  token: string,
+  sesionId: string,
+  nombre: string,
+  cantidad: number,
+  precioUnitarioVes: number,
+  idempotencyKey: string,
+) =>
+  invocar<CuentaResp>("panel_consumo_agregar", {
+    cfg,
+    token,
+    sesionId,
+    nombre,
+    cantidad,
+    precioUnitarioVes,
+    idempotencyKey,
+  });
+export const panelConsumoCorregir = (
+  cfg: ConfigPanel,
+  token: string,
+  consumoId: string,
+  cantidad: number,
+  precioUnitarioVes: number,
+  motivo: string | null,
+) =>
+  invocar<CuentaResp>("panel_consumo_corregir", {
+    cfg,
+    token,
+    consumoId,
+    cantidad,
+    precioUnitarioVes,
+    motivo,
+  });
+export const panelConsumoAnular = (cfg: ConfigPanel, token: string, consumoId: string, motivo: string) =>
+  invocar<CuentaResp>("panel_consumo_anular", { cfg, token, consumoId, motivo });
+export const panelConsumoMarcarPagado = (cfg: ConfigPanel, token: string, consumoId: string, referencia: string | null) =>
+  invocar<CuentaResp>("panel_consumo_marcar_pagado", { cfg, token, consumoId, referencia });
+export const panelConsumoRevertirPago = (cfg: ConfigPanel, token: string, consumoId: string, motivo: string | null) =>
+  invocar<CuentaResp>("panel_consumo_revertir_pago", { cfg, token, consumoId, motivo });
+export const panelCuentaPago = (
+  cfg: ConfigPanel,
+  token: string,
+  sesionId: string,
+  importeVes: number,
+  referencia: string | null,
+  idempotencyKey: string,
+) =>
+  invocar<CuentaResp>("panel_cuenta_pago", {
+    cfg,
+    token,
+    sesionId,
+    importeVes,
+    referencia,
+    idempotencyKey,
+  });
+export const panelCuentasPendientes = (cfg: ConfigPanel, token: string, soloPendientes: boolean, limite: number) =>
+  invocar<CuentaHistorial[]>("panel_cuentas_pendientes", { cfg, token, soloPendientes, limite });
