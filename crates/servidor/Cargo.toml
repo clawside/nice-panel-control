@@ -31,3 +31,7 @@ tempfile = "3"
 rust_xlsxwriter = "0.90"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 http-body-util = "0.1"
+
+# Servicio nativo de Windows (SCM): dispatcher, control handler y estados.
+[target.'cfg(windows)'.dependencies]
+windows-service = "0.8"
