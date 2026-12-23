@@ -19,8 +19,8 @@
 
 #[cfg(windows)]
 mod win {
-    use ciber_agente::bloqueo::{Bloqueo, MENSAJE_BLOQUEO};
-    use ciber_agente::{EstadoPuesto, MensajeEstado};
+    use ciber_agente::bloqueo::{Bloqueo, MotivoPantalla, VistaPuesto};
+    use ciber_agente::{EstadoPuesto, MensajeEstado, MotivoPuesto};
     use std::fs::OpenOptions;
     use std::io::{BufRead, BufReader, Write};
     use std::path::PathBuf;
@@ -138,6 +138,14 @@ mod win {
         log("politicas HKCU aplicadas (DisableTaskMgr, NoWinKeys, NoRun)");
     }
 
+    fn motivo_str(m: MotivoPantalla) -> &'static str {
+        match m {
+            MotivoPantalla::SinSesion => "sin_sesion",
+            MotivoPantalla::Finalizada => "finalizada",
+            MotivoPantalla::SinConexion => "sin_conexion",
+        }
+    }
+
     pub fn ejecutar() {
         log("nice-panel-puesto iniciando");
         aplicar_politicas();
@@ -188,8 +196,23 @@ mod win {
                 };
                 match msg.estado {
                     EstadoPuesto::Bloqueado => {
-                        bloqueo.mostrar(MENSAJE_BLOQUEO);
-                        log("estado recibido: bloqueado -> ventana mostrada");
+                        let motivo = match msg.motivo {
+                            Some(MotivoPuesto::Finalizada) => MotivoPantalla::Finalizada,
+                            Some(MotivoPuesto::SinConexion) => MotivoPantalla::SinConexion,
+                            _ => MotivoPantalla::SinSesion,
+                        };
+                        let vista = VistaPuesto {
+                            conectado: msg.conectado.unwrap_or(true),
+                            motivo,
+                            estacion: msg.estacion.clone().unwrap_or_default(),
+                        };
+                        bloqueo.mostrar_estado(vista);
+                        log(&format!(
+                            "estado recibido: bloqueado motivo={} conectado={:?} estacion={:?} -> ventana mostrada",
+                            motivo_str(motivo),
+                            msg.conectado,
+                            msg.estacion
+                        ));
                     }
                     EstadoPuesto::Desbloqueado => {
                         bloqueo.ocultar();

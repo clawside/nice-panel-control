@@ -128,10 +128,42 @@ impl EstadoPuesto {
     }
 }
 
-/// Línea servicio → interfaz de puesto: `{"estado":"bloqueado"}`.
+/// Motivo de la pantalla cuando el puesto está bloqueado (fase 9.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MotivoPuesto {
+    /// Sin sesión iniciada.
+    SinSesion,
+    /// La sesión acaba de terminar (agradecimiento y vuelta a caja).
+    Finalizada,
+    /// El servicio no logra hablar con el servidor (reconectando).
+    SinConexion,
+}
+
+impl MotivoPuesto {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            MotivoPuesto::SinSesion => "sin_sesion",
+            MotivoPuesto::Finalizada => "finalizada",
+            MotivoPuesto::SinConexion => "sin_conexion",
+        }
+    }
+}
+
+/// Línea servicio → interfaz de puesto:
+/// `{"estado":"bloqueado","motivo":"sin_sesion","conectado":true,"estacion":"PC-01"}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MensajeEstado {
     pub estado: EstadoPuesto,
+    /// Solo aplica a `bloqueado` (qué pantalla mostrar).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motivo: Option<MotivoPuesto>,
+    /// Conexión real con el servidor (último heartbeat).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conectado: Option<bool>,
+    /// Nombre público de la estación (p. ej. PC-01).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estacion: Option<String>,
 }
 
 /// Línea interfaz de puesto → servicio: `{"ack":"bloqueado"}`.
@@ -149,6 +181,12 @@ pub struct UiEstado {
     pub deseado: Option<EstadoPuesto>,
     /// Último estado que la interfaz confirmó con ACK.
     pub confirmado: Option<EstadoPuesto>,
+    /// Motivo a mostrar cuando `deseado == Bloqueado`.
+    pub motivo: Option<MotivoPuesto>,
+    /// Conexión real con el servidor (según el último heartbeat).
+    pub conectado: Option<bool>,
+    /// Nombre de la estación para la pantalla.
+    pub estacion: Option<String>,
 }
 
 /// Calcula el siguiente backoff (duplica, tope `max`, mínimo 1 s).
@@ -375,11 +413,18 @@ mod tests {
     fn protocolo_pipe_serializa_y_parsea() {
         let e = MensajeEstado {
             estado: EstadoPuesto::Bloqueado,
+            motivo: Some(MotivoPuesto::SinSesion),
+            conectado: Some(true),
+            estacion: Some("PC-01".into()),
         };
         assert_eq!(
             serde_json::to_string(&e).unwrap(),
-            "{\"estado\":\"bloqueado\"}"
+            "{\"estado\":\"bloqueado\",\"motivo\":\"sin_sesion\",\"conectado\":true,\"estacion\":\"PC-01\"}"
         );
+        // Compatibilidad: un mensaje antiguo sin campos nuevos sigue parseando.
+        let viejo: MensajeEstado = serde_json::from_str("{\"estado\":\"bloqueado\"}").unwrap();
+        assert_eq!(viejo.motivo, None);
+        assert_eq!(viejo.conectado, None);
         let a: MensajeAck = serde_json::from_str("{\"ack\":\"desbloqueado\"}").unwrap();
         assert_eq!(a.ack, EstadoPuesto::Desbloqueado);
         assert_eq!(EstadoPuesto::parse("bloqueado"), Some(EstadoPuesto::Bloqueado));

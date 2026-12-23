@@ -13,7 +13,7 @@
 //!   ~100 ms (ConnectNamedPipe / PeekNamedPipe) para poder atender la señal de
 //!   parada del SCM sin hilos bloqueados.
 
-use crate::{log_archivo, un_heartbeat_con_estado, EstadoPuesto, MensajeAck, MensajeEstado};
+use crate::{log_archivo, un_heartbeat_con_estado, EstadoPuesto, MensajeAck, MensajeEstado, MotivoPuesto};
 use crate::{
     a_instruccion, construir_cliente, siguiente_backoff, ConfigAgente, EstadoAgente, Instruccion,
     Nucleo, RUTA_CONFIG_SERVICIO, UiEstado,
@@ -158,6 +158,9 @@ fn correr(cfg_path: &str, log: &Path) -> Result<(), String> {
 
     // Servidor del named pipe en su propio hilo.
     let ui = Arc::new(Mutex::new(UiEstado::default()));
+    if let Ok(mut g) = ui.lock() {
+        g.estacion = Some(cfg.pc_id.clone());
+    }
     let stop_pipe = Arc::clone(&stop);
     let ui_pipe = Arc::clone(&ui);
     let log_pipe = log.to_path_buf();
@@ -203,6 +206,10 @@ async fn bucle_heartbeat(
     let intervalo = Duration::from_secs(cfg.intervalo_seg.max(1));
     let max = Duration::from_secs(cfg.backoff_max_seg.max(1));
     let mut backoff = intervalo;
+    // Cuánto tiempo se muestra «Tu sesión ha finalizado» antes de volver al
+    // mensaje de bienvenida (sin sesión).
+    const FINALIZADA_SEG: u64 = 90;
+    let mut finalizada_hasta: Option<std::time::Instant> = None;
 
     loop {
         if stop.load(Ordering::SeqCst) {
@@ -223,13 +230,34 @@ async fn bucle_heartbeat(
                 let instr = a_instruccion(&resp.instruccion);
                 nucleo.exito(sesion, instr);
                 // Publicar el estado deseado en el pipe: solo `Bloquear`
-                // bloquea; cualquier otra instrucción desbloquea.
-                let deseado = match instr {
-                    Instruccion::Bloquear => EstadoPuesto::Bloqueado,
-                    _ => EstadoPuesto::Desbloqueado,
+                // bloquea; cualquier otra instrucción desbloquea. Si venimos de
+                // una sesión activa (antes Desbloqueado), la pantalla muestra
+                // «Tu sesión ha finalizado» durante FINALIZADA_SEG.
+                let ahora = std::time::Instant::now();
+                let previo = ui.lock().ok().and_then(|g| g.deseado);
+                let (deseado, motivo) = match instr {
+                    Instruccion::Bloquear => {
+                        if previo == Some(EstadoPuesto::Desbloqueado) {
+                            finalizada_hasta = Some(ahora + Duration::from_secs(FINALIZADA_SEG));
+                        }
+                        let motivo = match finalizada_hasta {
+                            Some(h) if ahora < h => MotivoPuesto::Finalizada,
+                            _ => {
+                                finalizada_hasta = None;
+                                MotivoPuesto::SinSesion
+                            }
+                        };
+                        (EstadoPuesto::Bloqueado, Some(motivo))
+                    }
+                    _ => {
+                        finalizada_hasta = None;
+                        (EstadoPuesto::Desbloqueado, None)
+                    }
                 };
                 if let Ok(mut g) = ui.lock() {
                     g.deseado = Some(deseado);
+                    g.motivo = motivo;
+                    g.conectado = Some(true);
                 }
                 backoff = intervalo;
                 log_svc(
@@ -248,6 +276,14 @@ async fn bucle_heartbeat(
             }
             Err(e) => {
                 nucleo.fallo();
+                // Sin enlace con el servidor: la pantalla de bloqueo (si está
+                // bloqueado) pasa a «Estamos restableciendo la conexión».
+                if let Ok(mut g) = ui.lock() {
+                    g.conectado = Some(false);
+                    if g.deseado == Some(EstadoPuesto::Bloqueado) {
+                        g.motivo = Some(MotivoPuesto::SinConexion);
+                    }
+                }
                 log_svc(
                     log,
                     &format!(
@@ -439,28 +475,41 @@ fn hilo_pipe(ui: Arc<Mutex<UiEstado>>, stop: Arc<AtomicBool>, sid_ui: String, lo
         }
         log_svc(&log, "pipe: interfaz de puesto conectada");
 
-        let mut ultimo_enviado: Option<EstadoPuesto> = None;
+        let mut ultimo_linea = String::new();
         let mut recibido: Vec<u8> = Vec::new();
 
         loop {
             if stop.load(Ordering::SeqCst) {
                 break;
             }
-            // a) Enviar estado deseado cuando cambie o al conectar.
-            let deseado = match ui.lock() {
-                Ok(g) => g.deseado,
+            // a) Enviar el estado completo cuando cambie o al conectar.
+            let candidato = match ui.lock() {
+                Ok(g) => g.deseado.map(|d| MensajeEstado {
+                    estado: d,
+                    motivo: if d == EstadoPuesto::Bloqueado { g.motivo } else { None },
+                    conectado: g.conectado,
+                    estacion: g.estacion.clone(),
+                }),
                 Err(_) => None,
             };
-            if let Some(d) = deseado {
-                if ultimo_enviado != Some(d) {
-                    let linea = format!(
-                        "{}\n",
-                        serde_json::to_string(&MensajeEstado { estado: d })
-                            .unwrap_or_else(|_| "{\"estado\":\"bloqueado\"}".into())
-                    );
+            if let Some(m) = candidato {
+                let linea = format!(
+                    "{}\n",
+                    serde_json::to_string(&m)
+                        .unwrap_or_else(|_| "{\"estado\":\"bloqueado\"}".into())
+                );
+                if linea != ultimo_linea {
                     if escribir_linea(handle, &linea) {
-                        ultimo_enviado = Some(d);
-                        log_svc(&log, &format!("pipe: estado enviado: {}", d.as_str()));
+                        ultimo_linea = linea;
+                        log_svc(
+                            &log,
+                            &format!(
+                                "pipe: estado enviado: {} motivo={:?} conectado={:?}",
+                                m.estado.as_str(),
+                                m.motivo,
+                                m.conectado
+                            ),
+                        );
                     } else {
                         let err = unsafe { GetLastError() };
                         log_svc(&log, &format!("pipe: WriteFile falló (err={err}); desconectando"));
