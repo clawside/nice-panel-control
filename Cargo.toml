@@ -5,6 +5,7 @@ members = [
   "crates/servidor",
   "crates/agente",
   "crates/protocolo",
+  "crates/puesto",
   "apps/panel/src-tauri",
 ]
 default-members = ["crates/tarifa", "crates/servidor", "crates/agente", "crates/protocolo"]

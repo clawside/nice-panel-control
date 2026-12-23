@@ -15,12 +15,26 @@
 //!   sin interceptar credenciales ni eludir el inicio seguro) se documenta en
 //!   `DOCS/AGENTE-WINDOWS.md` y se activa por configuración; en Linux (desarrollo)
 //!   el "bloqueo" es un estado lógico que se registra en log.
+//!
+//! FASE 9: el binario corre como servicio nativo de Windows (`NicePanelAgent`)
+//! y la interfaz de bloqueo vive en `nice-panel-puesto.exe` (sesión interactiva
+//! del usuario estándar) comunicada por named pipe local autenticado.
 
 pub mod bloqueo;
 pub mod tls;
 
+#[cfg(windows)]
+pub mod servicio;
+
+use ciber_protocolo::{HeartbeatAgente, HeartbeatResp, InstruccionAgente};
 use serde::{Deserialize, Serialize};
+use std::io::Write;
+use std::path::Path;
 use std::time::Duration;
+
+/// Ruta por defecto de la configuración cuando `ciber-agente` corre como
+/// servicio de Windows (si no se pasa `--config`).
+pub const RUTA_CONFIG_SERVICIO: &str = r"C:\ProgramData\NicePanel\agente\agente.json";
 
 /// Estado operativo que el agente mantiene localmente.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -66,6 +80,11 @@ pub struct ConfigAgente {
     pub backoff_max_seg: u64,
     /// `true` solo para desarrollo en localhost.
     pub dev_insecure: bool,
+    /// FASE 9: SID del usuario estándar (p. ej. `S-1-5-21-...`) que puede
+    /// conectarse al named pipe de la interfaz de puesto. Lo escribe el
+    /// instalador. Si falta, el servicio usa `AU` como fallback.
+    #[serde(default)]
+    pub ui_sid: Option<String>,
 }
 
 impl Default for ConfigAgente {
@@ -78,14 +97,173 @@ impl Default for ConfigAgente {
             intervalo_seg: 10,
             backoff_max_seg: 60,
             dev_insecure: false,
+            ui_sid: None,
         }
     }
+}
+
+/// Estado de bloqueo que el servicio desea comunicar a la interfaz de puesto
+/// y que la interfaz confirma por el named pipe (fase 9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EstadoPuesto {
+    Bloqueado,
+    Desbloqueado,
+}
+
+impl EstadoPuesto {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            EstadoPuesto::Bloqueado => "bloqueado",
+            EstadoPuesto::Desbloqueado => "desbloqueado",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "bloqueado" => Some(EstadoPuesto::Bloqueado),
+            "desbloqueado" => Some(EstadoPuesto::Desbloqueado),
+            _ => None,
+        }
+    }
+}
+
+/// Línea servicio → interfaz de puesto: `{"estado":"bloqueado"}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MensajeEstado {
+    pub estado: EstadoPuesto,
+}
+
+/// Línea interfaz de puesto → servicio: `{"ack":"bloqueado"}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MensajeAck {
+    pub ack: EstadoPuesto,
+}
+
+/// Estado compartido entre el heartbeat del servicio y el hilo del named pipe.
+#[derive(Debug, Default)]
+pub struct UiEstado {
+    /// Hay una interfaz de puesto conectada al pipe.
+    pub conectada: bool,
+    /// Último estado que el servicio pidió mostrar.
+    pub deseado: Option<EstadoPuesto>,
+    /// Último estado que la interfaz confirmó con ACK.
+    pub confirmado: Option<EstadoPuesto>,
 }
 
 /// Calcula el siguiente backoff (duplica, tope `max`, mínimo 1 s).
 pub fn siguiente_backoff(actual: Duration, max: Duration) -> Duration {
     let n = actual.max(Duration::from_secs(1)).saturating_mul(2);
     n.min(max)
+}
+
+/// Lee `agente.json`, tolerando BOM UTF-8 (PowerShell `Set-Content -Encoding UTF8`).
+pub fn leer_config(ruta: &str) -> Result<ConfigAgente, String> {
+    let txt = std::fs::read_to_string(ruta).map_err(|e| format!("leer {ruta}: {e}"))?;
+    let txt = txt.strip_prefix('\u{feff}').unwrap_or(&txt);
+    serde_json::from_str(txt).map_err(|e| format!("parsear {ruta}: {e}"))
+}
+
+/// `true` si la URL apunta a loopback (único lugar donde vale `--dev-insecure`).
+pub fn es_loopback(url: &str) -> bool {
+    url.contains("127.0.0.1") || url.contains("localhost") || url.contains("[::1]")
+}
+
+pub fn a_instruccion(i: &InstruccionAgente) -> Instruccion {
+    match i {
+        InstruccionAgente::Nada => Instruccion::Nada,
+        InstruccionAgente::IniciarSesion => Instruccion::IniciarSesion,
+        InstruccionAgente::FinalizarSesion => Instruccion::FinalizarSesion,
+        InstruccionAgente::Bloquear => Instruccion::Bloquear,
+        InstruccionAgente::Desbloquear => Instruccion::Desbloquear,
+    }
+}
+
+/// Construye el cliente HTTP con TLS y fijado de huella SHA-256 (opción A).
+///
+/// `--dev-insecure` (solo localhost) permite HTTP plano en desarrollo.
+pub fn construir_cliente(cfg: &ConfigAgente) -> Result<reqwest::Client, String> {
+    let mut b = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .connect_timeout(Duration::from_secs(3))
+        .https_only(!cfg.dev_insecure)
+        .user_agent(format!("nice-panel-agent/{}", env!("CARGO_PKG_VERSION")));
+    if cfg.dev_insecure {
+        return b.build().map_err(|e| e.to_string());
+    }
+    let huella = cfg
+        .huella_cert
+        .as_deref()
+        .ok_or("falta huella_cert (huella SHA-256 del certificado del servidor)")?;
+    // Opción A: el cliente solo confía en el certificado cuya huella SHA-256
+    // fijó el operador al enrolar. No hay CA ni nombre de dominio.
+    let verificador = crate::tls::VerificadorHuella::nuevo(huella)?;
+    #[allow(deprecated)] // proveedor estándar; el aviso de PQ es informativo
+    let proveedor = rustls::crypto::ring::default_provider();
+    let mut tls_cfg = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(proveedor))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?
+        .dangerous()
+        .with_custom_certificate_verifier(std::sync::Arc::new(verificador))
+        .with_no_client_auth();
+    tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    b = b.use_preconfigured_tls(tls_cfg);
+    b.build().map_err(|e| e.to_string())
+}
+
+/// Manda un heartbeat al servidor (modo consola: `ui_activa`/`sesion_local`
+/// no informados).
+pub async fn un_heartbeat(
+    cli: &reqwest::Client,
+    cfg: &ConfigAgente,
+    ui_activa: Option<bool>,
+) -> Result<HeartbeatResp, String> {
+    un_heartbeat_con_estado(cli, cfg, ui_activa, None).await
+}
+
+/// Manda un heartbeat con estado local opcional (`sesion_local` informativo).
+pub async fn un_heartbeat_con_estado(
+    cli: &reqwest::Client,
+    cfg: &ConfigAgente,
+    ui_activa: Option<bool>,
+    sesion_local: Option<String>,
+) -> Result<HeartbeatResp, String> {
+    let url = format!(
+        "{}/api/v1/agente/heartbeat",
+        cfg.servidor.trim_end_matches('/')
+    );
+    let body = HeartbeatAgente {
+        pc_id: cfg.pc_id.clone(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        sesion_local,
+        ui_activa,
+    };
+    let resp = cli
+        .post(&url)
+        .bearer_auth(&cfg.token)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status()));
+    }
+    resp.json::<HeartbeatResp>().await.map_err(|e| e.to_string())
+}
+
+/// Añade una línea con fecha UTC a un log de archivo (append, crea directorio).
+pub fn log_archivo(ruta: &Path, msg: &str) {
+    if let Some(dir) = ruta.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let ts = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ");
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(ruta)
+    {
+        let _ = writeln!(f, "{ts} {msg}");
+    }
 }
 
 /// Estado interno del agente (testeable sin red).
@@ -117,7 +295,10 @@ impl Nucleo {
     /// lo ordena explícitamente tras reconectar). El agente nunca inicia por
     /// su cuenta: solo obedece instrucciones.
     pub fn debe_bloquear(&self) -> bool {
-        matches!(self.ultima_instruccion, Instruccion::IniciarSesion | Instruccion::Bloquear)
+        matches!(
+            self.ultima_instruccion,
+            Instruccion::IniciarSesion | Instruccion::Bloquear
+        )
     }
 }
 
@@ -165,5 +346,43 @@ mod tests {
         assert!(c.token.is_empty());
         assert_eq!(c.intervalo_seg, 10);
         assert_eq!(c.pc_id, "PC-01");
+        assert!(c.ui_sid.is_none());
+    }
+
+    #[test]
+    fn config_tolera_bom_y_ui_sid_opcional() {
+        let dir = std::env::temp_dir().join(format!("np-cfg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("agente.json");
+        let txt = format!(
+            "\u{feff}{{\"servidor\":\"https://x\",\"pc_id\":\"PC-01\",\"token\":\"t\",\"huella_cert\":null,\"intervalo_seg\":10,\"backoff_max_seg\":60,\"dev_insecure\":false}}"
+        );
+        std::fs::write(&p, txt).unwrap();
+        let c = leer_config(p.to_str().unwrap()).unwrap();
+        assert!(c.ui_sid.is_none());
+        // Con ui_sid presente se conserva.
+        std::fs::write(
+            &p,
+            "{\"servidor\":\"https://x\",\"pc_id\":\"PC-01\",\"token\":\"t\",\"huella_cert\":null,\"intervalo_seg\":10,\"backoff_max_seg\":60,\"dev_insecure\":false,\"ui_sid\":\"S-1-5-21-1-2-3-1000\"}",
+        )
+        .unwrap();
+        let c = leer_config(p.to_str().unwrap()).unwrap();
+        assert_eq!(c.ui_sid.as_deref(), Some("S-1-5-21-1-2-3-1000"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn protocolo_pipe_serializa_y_parsea() {
+        let e = MensajeEstado {
+            estado: EstadoPuesto::Bloqueado,
+        };
+        assert_eq!(
+            serde_json::to_string(&e).unwrap(),
+            "{\"estado\":\"bloqueado\"}"
+        );
+        let a: MensajeAck = serde_json::from_str("{\"ack\":\"desbloqueado\"}").unwrap();
+        assert_eq!(a.ack, EstadoPuesto::Desbloqueado);
+        assert_eq!(EstadoPuesto::parse("bloqueado"), Some(EstadoPuesto::Bloqueado));
+        assert_eq!(EstadoPuesto::parse("otro"), None);
     }
 }

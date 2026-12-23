@@ -1,0 +1,557 @@
+﻿# =============================================================================
+# agente-servicio.ps1 — Instalador idempotente del servicio NicePanelAgent
+# (ciber-agente como servicio nativo de Windows + interfaz de puesto
+# nice-panel-puesto.exe en la sesión del usuario estándar) — FASE 9.
+#
+# Uso (PowerShell como administrador):
+#   .\agente-servicio.ps1 -Accion instalar  -OrigenExe "C:\ruta\release" `
+#       -OrigenConfig "C:\ruta\agente.json" -Usuario "Cyber"
+#   .\agente-servicio.ps1 -Accion actualizar -OrigenExe "..."
+#   .\agente-servicio.ps1 -Accion iniciar | detener | estado | mantenimiento
+#   .\agente-servicio.ps1 -Accion desinstalar [-BorrarDatos]
+#
+# Códigos de salida: 0 = OK · 1 = error de operación · 2 = parámetros/origen
+# inválido · 5 = se requieren privilegios de administrador.
+# =============================================================================
+[CmdletBinding()]
+param(
+  [Parameter(Mandatory = $true)]
+  [ValidateSet('instalar', 'actualizar', 'iniciar', 'detener', 'desinstalar', 'estado', 'mantenimiento')]
+  [string]$Accion,
+
+  [string]$BinDir = "C:\Program Files\NicePanel\Agente",
+  [string]$DataDir = "C:\ProgramData\NicePanel\agente",
+  [string]$Usuario = "Cyber",
+  [string]$OrigenExe = "",
+  [string]$OrigenConfig = "",
+  [switch]$BorrarDatos
+)
+
+$ErrorActionPreference = "Stop"
+$NOMBRE_SERVICIO = "NicePanelAgent"
+$TAREA_UI = "NicePanel-Agente-UI"
+$NOMBRE_EXE_AGENTE = "ciber-agente.exe"
+$NOMBRE_EXE_PUESTO = "nice-panel-puesto.exe"
+
+# ---------------------------------------------------------------------------
+# Utilidades
+# ---------------------------------------------------------------------------
+function Confirmar-Admin {
+  $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+  $p = New-Object Security.Principal.WindowsPrincipal($id)
+  if (-not $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    Write-Host "ERROR: este script requiere una consola de PowerShell como administrador."
+    exit 5
+  }
+}
+
+function Write-Log {
+  param([string]$Msg)
+  $ts = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
+  $line = "$ts $Msg"
+  Write-Host $line
+  try {
+    $logDir = Join-Path $DataDir "logs"
+    if (-not (Test-Path $logDir)) { New-Item -ItemType Directory -Force -Path $logDir | Out-Null }
+    $logFile = Join-Path $logDir "instalacion.log"
+    $enc = New-Object System.Text.UTF8Encoding($false)
+    [IO.File]::AppendAllText($logFile, $line + "`r`n", $enc)
+  } catch { }
+}
+
+function Escribir-ConfigUtf8SinBom {
+  param([string]$Ruta, [string]$Texto)
+  $enc = New-Object System.Text.UTF8Encoding($false)
+  [IO.File]::WriteAllText($Ruta, $Texto, $enc)
+}
+
+function Obtener-SidUsuario {
+  param([string]$Nombre)
+  try {
+    $u = Get-LocalUser -Name $Nombre -ErrorAction Stop
+    if ($u -and $u.SID) { return $u.SID.Value }
+  } catch { }
+  try {
+    $nt = New-Object System.Security.Principal.NTAccount($Nombre)
+    $sid = $nt.Translate([Security.Principal.SecurityIdentifier])
+    return $sid.Value
+  } catch { }
+  return $null
+}
+
+function Usuario-Conectado {
+  param([string]$Nombre)
+  try {
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    $salida = (& quser.exe 2>&1) -join "`n"
+    $ErrorActionPreference = $prev
+    if ($salida -match "(?im)^\s*>?\s*$([regex]::Escape($Nombre))\b") { return $true }
+  } catch { }
+  return $false
+}
+
+function Esperar-ServicioEstado {
+  param([string]$Estado, [int]$TimeoutSeg = 25)
+  $fin = (Get-Date).AddSeconds($TimeoutSeg)
+  while ((Get-Date) -lt $fin) {
+    $svc = Get-Service -Name $NOMBRE_SERVICIO -ErrorAction SilentlyContinue
+    if ($svc -and [string]$svc.Status -eq $Estado) { return $true }
+    Start-Sleep -Milliseconds 500
+  }
+  $svc = Get-Service -Name $NOMBRE_SERVICIO -ErrorAction SilentlyContinue
+  return ($svc -and [string]$svc.Status -eq $Estado)
+}
+
+function Esperar-ServicioEliminado {
+  param([int]$TimeoutSeg = 30)
+  $fin = (Get-Date).AddSeconds($TimeoutSeg)
+  while ((Get-Date) -lt $fin) {
+    $svc = Get-Service -Name $NOMBRE_SERVICIO -ErrorAction SilentlyContinue
+    if (-not $svc) { return $true }
+    Start-Sleep -Milliseconds 500
+  }
+  return $false
+}
+
+function Invoke-Sc {
+  param([string[]]$Argumentos, [switch]$PermitirFallo)
+  $linea = "sc.exe " + ($Argumentos -join " ")
+  Write-Log "  > $linea"
+  $prev = $ErrorActionPreference
+  $ErrorActionPreference = "Continue"
+  $salida = & sc.exe @Argumentos 2>&1
+  $codigo = $LASTEXITCODE
+  $ErrorActionPreference = $prev
+  if ($salida) { Write-Log ("    " + (($salida | Out-String).Trim() -replace "`r?`n", " | ")) }
+  if ($codigo -ne 0 -and -not $PermitirFallo) {
+    throw "Falló '$linea' (código $codigo)"
+  }
+  return $codigo
+}
+
+function Matar-ProcesoSilencioso {
+  param([string]$NombreProceso)
+  $procs = Get-Process -Name $NombreProceso -ErrorAction SilentlyContinue
+  if ($procs) {
+    foreach ($p in $procs) {
+      try {
+        Stop-Process -Id $p.Id -Force -ErrorAction Stop
+        Write-Log "  proceso $NombreProceso (PID $($p.Id)) detenido"
+      } catch {
+        Write-Log "  aviso: no se pudo detener $NombreProceso (PID $($p.Id)): $($_.Exception.Message)"
+      }
+    }
+  }
+}
+
+function Detener-Interfaz {
+  try {
+    $t = Get-ScheduledTask -TaskName $TAREA_UI -ErrorAction SilentlyContinue
+    if ($t) {
+      Stop-ScheduledTask -TaskName $TAREA_UI -ErrorAction SilentlyContinue
+      Write-Log "  tarea $TAREA_UI detenida"
+    }
+  } catch { Write-Log "  aviso: Stop-ScheduledTask ${TAREA_UI}: $($_.Exception.Message)" }
+  Matar-ProcesoSilencioso "nice-panel-puesto"
+}
+
+function Detener-ServicioAgente {
+  $svc = Get-Service -Name $NOMBRE_SERVICIO -ErrorAction SilentlyContinue
+  if ($svc) {
+    if ([string]$svc.Status -ne "Stopped") {
+      Write-Log "Deteniendo servicio $NOMBRE_SERVICIO..."
+      $null = Invoke-Sc -Argumentos @("stop", $NOMBRE_SERVICIO) -PermitirFallo
+      if (-not (Esperar-ServicioEstado -Estado "Stopped" -TimeoutSeg 30)) {
+        Write-Log "  aviso: el servicio no llegó a Stopped en 30s; se intenta terminar el proceso"
+        Matar-ProcesoSilencioso "ciber-agente"
+      }
+    } else {
+      Write-Log "  servicio $NOMBRE_SERVICIO ya estaba detenido"
+    }
+  } else {
+    Write-Log "  servicio $NOMBRE_SERVICIO no está instalado"
+  }
+}
+
+function Eliminar-TareasLegacy {
+  Write-Log "Limpiando tareas programadas legadas del agente de consola..."
+  try {
+    $tareas = Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object {
+      $_.TaskName -like "NicePanel-Agente-*" -and $_.TaskName -ne $TAREA_UI
+    }
+    foreach ($t in $tareas) {
+      try { Stop-ScheduledTask -TaskName $t.TaskName -ErrorAction SilentlyContinue } catch { }
+      try {
+        Unregister-ScheduledTask -TaskName $t.TaskName -Confirm:$false -ErrorAction Stop
+        Write-Log "  tarea legada eliminada: $($t.TaskName)"
+      } catch {
+        Write-Log "  aviso: no se pudo eliminar la tarea legada $($t.TaskName): $($_.Exception.Message)"
+      }
+    }
+  } catch {
+    Write-Log "  aviso: no se pudieron enumerar tareas programadas: $($_.Exception.Message)"
+  }
+  # Procesos de consola ciber-agente.exe (sin --service) que sigan vivos.
+  try {
+    $procs = Get-CimInstance Win32_Process -Filter "Name='ciber-agente.exe'" -ErrorAction SilentlyContinue
+    foreach ($p in $procs) {
+      $cmd = [string]$p.CommandLine
+      if ($cmd -notmatch "--service") {
+        try {
+          Stop-Process -Id $p.ProcessId -Force -ErrorAction Stop
+          Write-Log "  proceso legado ciber-agente (PID $($p.ProcessId)) detenido"
+        } catch {
+          Write-Log "  aviso: no se pudo detener ciber-agente legado (PID $($p.ProcessId))"
+        }
+      }
+    }
+  } catch { }
+}
+
+function Asegurar-Directorios {
+  foreach ($d in @($BinDir, $DataDir, (Join-Path $DataDir "logs"))) {
+    if (-not (Test-Path $d)) {
+      New-Item -ItemType Directory -Force -Path $d | Out-Null
+      Write-Log "  directorio creado: $d"
+    }
+  }
+}
+
+function Copiar-Binarios {
+  if ([string]::IsNullOrWhiteSpace($OrigenExe)) {
+    throw "Falta -OrigenExe (carpeta con $NOMBRE_EXE_AGENTE y $NOMBRE_EXE_PUESTO compilados)"
+  }
+  $origAgente = Join-Path $OrigenExe $NOMBRE_EXE_AGENTE
+  $origPuesto = Join-Path $OrigenExe $NOMBRE_EXE_PUESTO
+  foreach ($f in @($origAgente, $origPuesto)) {
+    if (-not (Test-Path $f)) { throw "No existe el binario de origen: $f" }
+  }
+  $destAgente = Join-Path $BinDir $NOMBRE_EXE_AGENTE
+  $destPuesto = Join-Path $BinDir $NOMBRE_EXE_PUESTO
+  try {
+    Copy-Item -Path $origAgente -Destination $destAgente -Force
+    Copy-Item -Path $origPuesto -Destination $destPuesto -Force
+  } catch {
+    throw "No se pudieron copiar los binarios (¿están en uso?): $($_.Exception.Message)"
+  }
+  Write-Log "  binarios copiados a $BinDir"
+}
+
+function Asegurar-Config {
+  param([string]$SidUsuario)
+  $cfgPath = Join-Path $DataDir "agente.json"
+  if (-not (Test-Path $cfgPath)) {
+    if (-not [string]::IsNullOrWhiteSpace($OrigenConfig) -and (Test-Path $OrigenConfig)) {
+      Copy-Item -Path $OrigenConfig -Destination $cfgPath -Force
+      Write-Log "  agente.json copiado desde $OrigenConfig"
+    } else {
+      Write-Log "  AVISO: no existe $cfgPath y no se pasó -OrigenConfig; el servicio no podrá conectar hasta crearlo"
+      return
+    }
+  }
+  # Reescribir compacto UTF-8 sin BOM garantizando ui_sid (si se conoce el SID).
+  try {
+    $raw = [IO.File]::ReadAllText($cfgPath)
+    if ($raw.Length -gt 0 -and $raw[0] -eq [char]0xFEFF) { $raw = $raw.Substring(1) }
+    $obj = $raw | ConvertFrom-Json
+    $cambio = $false
+    if ($SidUsuario) {
+      $actual = $null
+      if ($obj.PSObject.Properties['ui_sid']) { $actual = [string]$obj.ui_sid }
+      if ($actual -ne $SidUsuario) {
+        $obj | Add-Member -NotePropertyName "ui_sid" -NotePropertyValue $SidUsuario -Force
+        $cambio = $true
+        Write-Log "  agente.json: ui_sid=$SidUsuario"
+      } else {
+        Write-Log "  agente.json: ui_sid ya estaba correcto"
+      }
+    } else {
+      Write-Log "  AVISO: no se encontró el usuario '$Usuario' ni su SID; agente.json queda sin ui_sid (el servicio usará AU como fallback)"
+    }
+    if ($cambio -or $true) {
+      # Normaliza a JSON compacto UTF-8 sin BOM (idempotente).
+      $out = $obj | ConvertTo-Json -Depth 10 -Compress
+      Escribir-ConfigUtf8SinBom -Ruta $cfgPath -Texto $out
+    }
+  } catch {
+    Write-Log "  AVISO: no se pudo actualizar ui_sid en ${cfgPath}: $($_.Exception.Message)"
+  }
+}
+
+function Aplicar-AclDatos {
+  Write-Log "Aplicando ACL a $DataDir (herencia rota; SYSTEM/Admins F, NT SERVICE\NicePanelAgent M)..."
+  $icArgs = @(
+    $DataDir, "/inheritance:r", "/grant:r",
+    "SYSTEM:(OI)(CI)F",
+    "BUILTIN\Administrators:(OI)(CI)F",
+    "NT SERVICE\${NOMBRE_SERVICIO}:(OI)(CI)M"
+  )
+  try {
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    $null = & icacls.exe @icArgs 2>&1
+    $rc = $LASTEXITCODE
+    $ErrorActionPreference = $prev
+    if ($rc -ne 0) {
+      Write-Log "  AVISO: icacls devolvió código $rc; revisar permisos de $DataDir manualmente"
+    } else {
+      Write-Log "  ACL aplicada"
+    }
+  } catch {
+    Write-Log "  AVISO: icacls falló: $($_.Exception.Message)"
+  }
+}
+
+function Crear-Servicio {
+  $exeAgente = Join-Path $BinDir $NOMBRE_EXE_AGENTE
+  $cfgPath = Join-Path $DataDir "agente.json"
+  $binPath = '"' + $exeAgente + '" --service --config "' + $cfgPath + '"'
+  Write-Log "Creando servicio $NOMBRE_SERVICIO..."
+  $null = Invoke-Sc -Argumentos @(
+    "create", $NOMBRE_SERVICIO,
+    "binPath=", $binPath,
+    "start=", "auto",
+    "obj=", "NT SERVICE\$NOMBRE_SERVICIO",
+    "DisplayName=", "Nice Panel Agent"
+  )
+  $null = Invoke-Sc -Argumentos @("description", $NOMBRE_SERVICIO, "Servicio nativo del agente de Nice Panel Control (heartbeat TLS y pipe del puesto).") -PermitirFallo
+  $null = Invoke-Sc -Argumentos @("sidtype", $NOMBRE_SERVICIO, "unrestricted") -PermitirFallo
+  $null = Invoke-Sc -Argumentos @("failure", $NOMBRE_SERVICIO, "reset=", "86400", "actions=", "restart/5000/restart/15000/restart/30000") -PermitirFallo
+  $null = Invoke-Sc -Argumentos @("failureflag", $NOMBRE_SERVICIO, "1") -PermitirFallo
+  Write-Log "  servicio creado (auto, cuenta NT SERVICE\$NOMBRE_SERVICIO, failure actions)"
+}
+
+function Iniciar-Servicio {
+  $svc = Get-Service -Name $NOMBRE_SERVICIO -ErrorAction SilentlyContinue
+  if (-not $svc) {
+    Write-Log "ERROR: el servicio $NOMBRE_SERVICIO no está instalado"
+    exit 1
+  }
+  if ([string]$svc.Status -eq "Running") {
+    Write-Log "  servicio $NOMBRE_SERVICIO ya está Running"
+    return
+  }
+  Write-Log "Iniciando servicio $NOMBRE_SERVICIO..."
+  $null = Invoke-Sc -Argumentos @("start", $NOMBRE_SERVICIO) -PermitirFallo
+  if (Esperar-ServicioEstado -Estado "Running" -TimeoutSeg 25) {
+    Write-Log "  servicio $NOMBRE_SERVICIO Running"
+  } else {
+    $estado = (Get-Service -Name $NOMBRE_SERVICIO -ErrorAction SilentlyContinue).Status
+    Write-Log "ERROR: el servicio $NOMBRE_SERVICIO no llegó a Running (estado=$estado). Revisar $DataDir\logs\agente.log"
+    exit 1
+  }
+}
+
+function Registrar-TareaUI {
+  if (-not (Get-LocalUser -Name $Usuario -ErrorAction SilentlyContinue)) {
+    Write-Log "  AVISO: el usuario '$Usuario' no existe; no se registra la tarea $TAREA_UI"
+    return
+  }
+  $exePuesto = Join-Path $BinDir $NOMBRE_EXE_PUESTO
+  Write-Log "Registrando tarea programada $TAREA_UI para $Usuario (AtLogOn, Interactive, Limited)..."
+  $action = New-ScheduledTaskAction -Execute $exePuesto
+  $trigger = New-ScheduledTaskTrigger -AtLogOn -User $Usuario
+  $principal = New-ScheduledTaskPrincipal -UserId $Usuario -LogonType Interactive -RunLevel Limited
+  $settings = New-ScheduledTaskSettingsSet `
+    -AllowStartIfOnBatteries `
+    -DontStopIfGoingOnBatteries `
+    -ExecutionTimeLimit ([TimeSpan]::Zero) `
+    -MultipleInstances IgnoreNew `
+    -RestartCount 99 `
+    -RestartInterval (New-TimeSpan -Minutes 1)
+  Register-ScheduledTask -TaskName $TAREA_UI -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Description "Interfaz de bloqueo de Nice Panel Control (sesion del usuario)" -Force | Out-Null
+  Write-Log "  tarea $TAREA_UI registrada"
+}
+
+function Iniciar-TareaUI {
+  $t = Get-ScheduledTask -TaskName $TAREA_UI -ErrorAction SilentlyContinue
+  if (-not $t) {
+    Write-Log "  AVISO: la tarea $TAREA_UI no existe; no se inicia"
+    return
+  }
+  if (Usuario-Conectado -Nombre $Usuario) {
+    try {
+      Start-ScheduledTask -TaskName $TAREA_UI -ErrorAction Stop
+      Write-Log "  tarea $TAREA_UI iniciada (usuario $Usuario con sesión)"
+    } catch {
+      Write-Log "  AVISO: no se pudo iniciar ${TAREA_UI}: $($_.Exception.Message)"
+    }
+  } else {
+    Write-Log "  usuario $Usuario sin sesión interactiva; $TAREA_UI arrancará en su próximo inicio de sesión"
+  }
+}
+
+function Instalar-Completo {
+  param([string]$Modo)
+  if ([string]::IsNullOrWhiteSpace($OrigenExe)) {
+    Write-Log "ERROR: la acción '$Modo' requiere -OrigenExe"
+    exit 2
+  }
+  Write-Log "== Nice Panel Control · $Modo del servicio $NOMBRE_SERVICIO =="
+  Asegurar-Directorios
+
+  # Detener todo antes de tocar binarios/servicio/tarea.
+  Detener-Interfaz
+  Detener-ServicioAgente
+  Eliminar-TareasLegacy
+
+  $svc = Get-Service -Name $NOMBRE_SERVICIO -ErrorAction SilentlyContinue
+  if ($svc) {
+    Write-Log "Eliminando servicio existente $NOMBRE_SERVICIO para recrearlo..."
+    $null = Invoke-Sc -Argumentos @("stop", $NOMBRE_SERVICIO) -PermitirFallo
+    $null = Esperar-ServicioEstado -Estado "Stopped" -TimeoutSeg 20
+    $null = Invoke-Sc -Argumentos @("delete", $NOMBRE_SERVICIO) -PermitirFallo
+    if (-not (Esperar-ServicioEliminado -TimeoutSeg 30)) {
+      Write-Log "  AVISO: el servicio existente sigue apareciendo tras delete; se intenta continuar"
+    }
+  }
+
+  # La tarea UI se re-registra al final (y su proceso ya está detenido).
+  try {
+    $t = Get-ScheduledTask -TaskName $TAREA_UI -ErrorAction SilentlyContinue
+    if ($t) {
+      Stop-ScheduledTask -TaskName $TAREA_UI -ErrorAction SilentlyContinue
+      Unregister-ScheduledTask -TaskName $TAREA_UI -Confirm:$false -ErrorAction SilentlyContinue
+      Write-Log "  tarea $TAREA_UI existente retirada"
+    }
+  } catch { }
+
+  Copiar-Binarios
+  $sid = Obtener-SidUsuario -Nombre $Usuario
+  if (-not $sid) { Write-Log "  AVISO: no se pudo obtener el SID de '$Usuario'" }
+  Asegurar-Config -SidUsuario $sid
+  Crear-Servicio
+  Aplicar-AclDatos
+  Iniciar-Servicio
+  Registrar-TareaUI
+  Iniciar-TareaUI
+  Write-Log "== $Modo completado =="
+}
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+Confirmar-Admin
+switch ($Accion) {
+  'instalar' {
+    Instalar-Completo -Modo "instalar"
+    exit 0
+  }
+  'actualizar' {
+    Instalar-Completo -Modo "actualizar"
+    exit 0
+  }
+  'iniciar' {
+    Write-Log "== Acción: iniciar =="
+    Iniciar-Servicio
+    Iniciar-TareaUI
+    Write-Log "== iniciar completado =="
+    exit 0
+  }
+  'detener' {
+    Write-Log "== Acción: detener =="
+    Detener-Interfaz
+    Detener-ServicioAgente
+    Write-Log "== detener completado =="
+    exit 0
+  }
+  'mantenimiento' {
+    Write-Log "== Acción: mantenimiento (servicio y UI detenidos para trabajo del admin) =="
+    Detener-Interfaz
+    Detener-ServicioAgente
+    Write-Log "== mantenimiento: servicio $NOMBRE_SERVICIO y tarea $TAREA_UI detenidos =="
+    exit 0
+  }
+  'desinstalar' {
+    Write-Log "== Acción: desinstalar =="
+    Detener-Interfaz
+    Detener-ServicioAgente
+    try {
+      $t = Get-ScheduledTask -TaskName $TAREA_UI -ErrorAction SilentlyContinue
+      if ($t) {
+        Unregister-ScheduledTask -TaskName $TAREA_UI -Confirm:$false -ErrorAction Stop
+        Write-Log "  tarea $TAREA_UI eliminada"
+      }
+    } catch { Write-Log "  aviso: no se pudo eliminar ${TAREA_UI}: $($_.Exception.Message)" }
+    Eliminar-TareasLegacy
+    $svc = Get-Service -Name $NOMBRE_SERVICIO -ErrorAction SilentlyContinue
+    if ($svc) {
+      $null = Invoke-Sc -Argumentos @("delete", $NOMBRE_SERVICIO) -PermitirFallo
+      if (-not (Esperar-ServicioEliminado -TimeoutSeg 30)) {
+        Write-Log "  AVISO: el servicio todavía aparece en el SCM; puede requerir reinicio"
+      }
+    } else {
+      Write-Log "  servicio $NOMBRE_SERVICIO no estaba instalado"
+    }
+    # Quitar solo nuestros binarios de BinDir (dejar el resto del directorio si existe).
+    foreach ($n in @($NOMBRE_EXE_AGENTE, $NOMBRE_EXE_PUESTO)) {
+      $f = Join-Path $BinDir $n
+      if (Test-Path $f) {
+        try { Remove-Item -Path $f -Force -ErrorAction Stop; Write-Log "  binario eliminado: $f" }
+        catch { Write-Log "  aviso: no se pudo eliminar ${f}: $($_.Exception.Message)" }
+      }
+    }
+    if ($BorrarDatos) {
+      if (Test-Path $DataDir) {
+        try {
+          Remove-Item -Path $DataDir -Recurse -Force -ErrorAction Stop
+          Write-Host "Datos eliminados: $DataDir"
+        } catch {
+          Write-Host "AVISO: no se pudo eliminar ${DataDir}: $($_.Exception.Message)"
+        }
+      }
+    } else {
+      Write-Host "Se conserva $DataDir (use -BorrarDatos para eliminarlo)."
+    }
+    Write-Log "== desinstalar completado =="
+    exit 0
+  }
+  'estado' {
+    Write-Log "== Acción: estado =="
+    Write-Host "== Estado NicePanelAgent =="
+    $svc = Get-Service -Name $NOMBRE_SERVICIO -ErrorAction SilentlyContinue
+    if ($svc) {
+      Write-Host ("Servicio  : {0} ({1})" -f $svc.Name, $svc.Status)
+      try {
+        $wmi = Get-CimInstance Win32_Service -Filter "Name='$NOMBRE_SERVICIO'" -ErrorAction Stop
+        Write-Host ("Cuenta    : {0} · StartMode: {1} · Path: {2}" -f $wmi.StartName, $wmi.StartMode, $wmi.PathName)
+      } catch { }
+    } else {
+      Write-Host "Servicio  : NO INSTALADO"
+    }
+    $t = Get-ScheduledTask -TaskName $TAREA_UI -ErrorAction SilentlyContinue
+    if ($t) {
+      Write-Host ("Tarea UI  : {0} · Estado: {1}" -f $t.TaskName, $t.State)
+    } else {
+      Write-Host "Tarea UI  : NO REGISTRADA"
+    }
+    $p = Get-Process -Name "nice-panel-puesto" -ErrorAction SilentlyContinue
+    if ($p) { Write-Host ("Puesto    : EN EJECUCIÓN (PID {0})" -f (($p | ForEach-Object { $_.Id }) -join ",")) }
+    else { Write-Host "Puesto    : no está corriendo" }
+
+    $logs = @(
+      (Join-Path $DataDir "logs\agente.log"),
+      (Join-Path $DataDir "logs\instalacion.log")
+    )
+    foreach ($lf in $logs) {
+      Write-Host "--- últimas líneas de $lf ---"
+      if (Test-Path $lf) {
+        try { Get-Content -Path $lf -Tail 15 | ForEach-Object { Write-Host $_ } } catch { Write-Host "(no se pudo leer)" }
+      } else {
+        Write-Host "(no existe)"
+      }
+    }
+    $puestoLog = Join-Path $env:LOCALAPPDATA "NicePanelPuesto\puesto.log"
+    Write-Host "--- últimas líneas de $puestoLog (admin actual) ---"
+    if (Test-Path $puestoLog) {
+      try { Get-Content -Path $puestoLog -Tail 10 | ForEach-Object { Write-Host $_ } } catch { Write-Host "(no se pudo leer)" }
+    } else { Write-Host "(no existe)" }
+
+    if ($svc -and [string]$svc.Status -eq "Running") { exit 0 } else { exit 1 }
+  }
+  default {
+    Write-Host "Acción desconocida: $Accion"
+    exit 2
+  }
+}
