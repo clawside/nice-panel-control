@@ -99,13 +99,31 @@ enumeración de ventanas desde otra sesión no es posible y la sesión de Cyber
 estaba desconectada (cambio de usuario), así que no se adjunta captura del
 escritorio bloqueado (captura visual pendiente con Cyber en consola).
 
+## 4b. Prueba en el anfitrión Windows 11 (migración real de producción)
+
+- `servidor-servicio.ps1 -Accion instalar -OrigenExe C:\NicePanel\dist-f9 -MigrarDesde C:\NicePanel`:
+  retiró la tarea legacy `NicePanel-Servidor`, migró `nice-panel.db` + `tls\` +
+  `catalogo.xlsx` a `C:\ProgramData\NicePanel\data\`, creó `NicePanelServer`
+  (auto, `NT SERVICE\NicePanelServer`), ACL con SIDs (`*S-1-5-18`,
+  `*S-1-5-32-544`, `NT SERVICE\NicePanelServer`), firewall `NicePanel-LAN`.
+- Servicio **Running** (sesión 0), escucha `0.0.0.0:8787`, **misma huella TLS
+  `9299db54…ac3`**, `/api/v1/salud` OK, login admin OK, `historial=30` (datos
+  intactos; PC-01 queda `interrumpida` por una sesión de prueba anterior).
+- Panel devuelto a producción (`panel.json` ← `panel.prod.json`:
+  `https://127.0.0.1:8787`, huella `9299db…`), relanzado en la sesión de enyer.
+- Fallo forzado: matar `ciber-servidor` → SCM lo reinicia en ~5 s
+  (PID 20328→16720), mismo log, estado intacto.
+- El laboratorio 8788 quedó detenido (su tarea `NicePanel-LabServidor` sigue
+  Ready). El agente del anfitrión sigue con sus tareas (`NicePanel-Agente-Prueba`,
+  `NicePanel-Agente-PC-01`); no se instaló `NicePanelAgent` como servicio en el
+  anfitrión (ese componente es para PCs cliente, ya probado en la VM).
+- Corrección adicional: `icacls` con `BUILTIN\Administrators` falla en Windows
+  en español; los scripts ahora usan SIDs (`*S-1-5-18`, `*S-1-5-32-544`).
+
 ## 4. Limitaciones / pendiente
 
-- **Anfitrión Windows 11**: no se migró aún su servidor de producción (8787) al
-  servicio; está listo el comando
-  `servidor-servicio.ps1 -Accion instalar -OrigenExe <release> -MigrarDesde C:\NicePanel`
-  (detiene la tarea legacy y copia BD/TLS/catálogo con la misma huella). El
-  laboratorio 8788 sigue como tarea programada.
+- Laboratorio 8788: tras migrar el anfitrión quedó detenido (tarea
+  `NicePanel-LabServidor` en Ready); reactivable con `Start-ScheduledTask`.
 - En la VM quedó instalado el agente como servicio (es el cliente de pruebas);
   el servidor de prueba se desinstaló. Quedó `C:\ProgramData\NicePanel-SrvTest`
   con la BD de prueba para revisión.

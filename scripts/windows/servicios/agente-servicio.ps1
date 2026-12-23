@@ -281,8 +281,8 @@ function Aplicar-AclDatos {
   Write-Log "Aplicando ACL a $DataDir (herencia rota; SYSTEM/Admins F, NT SERVICE\NicePanelAgent M)..."
   $icArgs = @(
     $DataDir, "/inheritance:r", "/grant:r",
-    "SYSTEM:(OI)(CI)F",
-    "BUILTIN\Administrators:(OI)(CI)F",
+    "*S-1-5-18:(OI)(CI)F",
+    "*S-1-5-32-544:(OI)(CI)F",
     "NT SERVICE\${NOMBRE_SERVICIO}:(OI)(CI)M"
   )
   try {

@@ -272,7 +272,7 @@ function Migrar-Datos {
 }
 
 function Configurar-Acl {
-  $aclArgs = '"{0}" /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "BUILTIN\Administrators:(OI)(CI)F" "{1}:(OI)(CI)M"' -f $DataDir, $CuentaServicio
+  $aclArgs = '"{0}" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "{1}:(OI)(CI)M"' -f $DataDir, $CuentaServicio
   $code = Invoke-Externo 'icacls.exe' $aclArgs
   if ($code -ne 0) { throw "icacls fallo sobre $DataDir (codigo $code)." }
 
