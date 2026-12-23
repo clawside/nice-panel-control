@@ -5,6 +5,29 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="color-scheme" content="light dark" />
     <title>Nice Panel Control · Nice Photo Store</title>
+    <script>
+      // Tema antes del primer pintado (evita destello blanco en modo oscuro).
+      // Misma regla que src/lib/tema.ts: sin preferencia guardada → claro.
+      (function () {
+        try {
+          var t = localStorage.getItem("nice-panel-tema");
+          var pref = t === "oscuro" || t === "claro" || t === "sistema" ? t : "claro";
+          var ef =
+            pref === "sistema"
+              ? window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches
+                ? "oscuro"
+                : "claro"
+              : pref;
+          document.documentElement.dataset.tema = ef;
+          document.documentElement.dataset.temaPreferido = pref;
+          document.documentElement.style.colorScheme = ef;
+        } catch (e) {}
+      })();
+    </script>
+    <style>
+      html { background: #f1f4fa; }
+      html[data-tema="oscuro"] { background: #090f1c; }
+    </style>
     <link rel="icon" type="image/svg+xml" href="/src/assets/marca-provisional.svg" />
   </head>
   <body>

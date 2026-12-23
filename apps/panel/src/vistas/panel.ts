@@ -20,11 +20,16 @@ export interface VistaPanel {
   desmontar(): void;
 }
 
+function numeroCorto(nombre: string): string {
+  const digitos = nombre.replace(/[^0-9]/g, "");
+  return (digitos || nombre).slice(-2).padStart(2, "0");
+}
+
 export function crearVistaPanel(estado: EstadoApp): VistaPanel {
   const confirmando = estado.confirmando;
   let manejadores: Array<() => void> = [];
 
-  function tarjeta(pc: PC, e: EstadoApp): string {
+  function tarjeta(pc: PC, e: EstadoApp, indice: number): string {
     const activa = pc.estado === "en_uso" && pc.inicioSesion != null;
     const ms = activa ? Math.max(0, ahoraSim() - (pc.inicioSesion as number)) : 0;
     const segundos = Math.floor(ms / 1000);
@@ -46,20 +51,31 @@ export function crearVistaPanel(estado: EstadoApp): VistaPanel {
           : "Sin señal de la PC (simulado)";
 
     return `
-      <article class="pc-demo" data-pc="${pc.id}" data-estado="${pc.estado}">
+      <article class="pc-demo" data-pc="${pc.id}" data-estado="${pc.estado}" role="group" aria-label="Estación ${pc.nombre} · ${ETIQUETA[pc.estado]}">
         <span class="franja-estado" aria-hidden="true"></span>
         <div class="pc-top">
-          <div>
-            <span class="pc-nombre">${pc.nombre}</span>
-            <span class="pc-extra">CybeRetail W10</span>
+          <div class="estacion-monitor" aria-hidden="true">
+            <div class="monitor-marco">
+              <div class="monitor-pantalla">
+                <span class="monitor-id">${numeroCorto(pc.nombre)}</span>
+                <span class="monitor-lineas"><i></i><i></i><i></i></span>
+              </div>
+            </div>
+            <div class="monitor-cuello"></div>
+            <div class="monitor-base"></div>
+          </div>
+          <div class="pc-id">
+            <span class="pc-nombre">${pc.nombre}<span class="pc-tecla" title="Tecla de acceso rápido: ${indice}">${indice}</span></span>
+            <span class="pc-extra">CybeRetail W10 · Demo</span>
           </div>
           <span class="estado ${pc.estado}" role="status" aria-label="Estado: ${ETIQUETA[pc.estado]}">
-            <span class="punto" aria-hidden="true"></span>${ETIQUETA[pc.estado]}
+            ${icono(pc.estado === "disponible" ? "check" : pc.estado === "en_uso" ? "reloj" : "wifi-off", 11)}<span>${ETIQUETA[pc.estado]}</span>
           </span>
         </div>
 
         <div class="pc-cuerpo">
           <div class="reloj-bloque">
+            <div class="rotulo-tiempo">Tiempo de uso</div>
             <div class="reloj-cifra" data-reloj="${pc.id}" aria-live="off">${formatearCronometro(ms)}</div>
             <div class="reloj-sub" data-sub="${pc.id}">${icono(pc.estado === "disponible" ? "check" : pc.estado === "en_uso" ? "reloj" : "wifi-off", 13)}<span>${sub}</span></div>
           </div>
@@ -151,24 +167,24 @@ export function crearVistaPanel(estado: EstadoApp): VistaPanel {
       <section class="resumen" aria-label="Resumen de las computadoras">
         <div class="tarjeta-resumen">
           <span class="icono-caja verde">${icono("check", 16)}</span>
-          <div><div class="rotulo">Libres</div><div class="valor">${libres} de ${e.pcs.length}</div></div>
+          <div class="cuerpo"><div class="rotulo">Disponibles</div><div class="valor">${libres} de ${e.pcs.length}</div><div class="detalle">Listas para iniciar</div></div>
         </div>
         <div class="tarjeta-resumen">
           <span class="icono-caja azul">${icono("usuarios", 16)}</span>
-          <div><div class="rotulo">Ocupadas</div><div class="valor">${ocupadas} de ${e.pcs.length}</div></div>
+          <div class="cuerpo"><div class="rotulo">Equipos activos</div><div class="valor">${ocupadas} de ${e.pcs.length}</div><div class="detalle">Sesiones en curso</div></div>
         </div>
         <div class="tarjeta-resumen">
           <span class="icono-caja gris">${icono("wifi-off", 16)}</span>
-          <div><div class="rotulo">Desconectadas</div><div class="valor">${desconectadas}</div></div>
+          <div class="cuerpo"><div class="rotulo">Desconectadas</div><div class="valor">${desconectadas}</div><div class="detalle">Simuladas sin señal</div></div>
         </div>
         <div class="tarjeta-resumen">
           <span class="icono-caja ambar">${icono("dinero", 16)}</span>
-          <div><div class="rotulo">En curso (estimado)</div><div class="valor">${formatearBs(totalEnCurso)}</div></div>
+          <div class="cuerpo"><div class="rotulo">Monto acumulado</div><div class="valor">${formatearBs(totalEnCurso)}</div><div class="detalle">En curso · estimado</div></div>
         </div>
       </section>
 
       <section class="pc-grid" aria-label="Computadoras">
-        ${e.pcs.map((pc) => tarjeta(pc, e)).join("")}
+        ${e.pcs.map((pc, i) => tarjeta(pc, e, i + 1)).join("")}
       </section>
       ${modal}
     `;

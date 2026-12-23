@@ -5,6 +5,7 @@
 // contenedor (`data-tema-opcion`). El estado inicial lo pinta quien llama.
 
 import { etiquetaTema, getTema, type Tema } from "../lib/tema";
+import { icono } from "./iconos";
 
 const OPCIONES: Array<{ valor: Tema; texto: string; detalle: string }> = [
   { valor: "claro", texto: "Claro", detalle: "Fondo claro con acentos azul y naranja" },
@@ -28,7 +29,7 @@ export function htmlSeccionTema(idBase = "tema"): string {
 
   return `
     <section class="panel" aria-label="Tema de la interfaz">
-      <h2>Tema de la interfaz</h2>
+      <h2>${icono("monitor", 16)} Tema de la interfaz</h2>
       <p class="desc">Aplica al instante y se recuerda en este equipo. Actualmente: <b>${etiquetaTema()}</b>.</p>
       <div class="tema-opciones" role="radiogroup" aria-label="Elige el tema">${opciones}</div>
       <p class="ayuda-tema">Si eliges <b>Sistema</b>, el tema cambia solo cuando el sistema operativo pasa entre claro y oscuro.</p>

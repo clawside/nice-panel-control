@@ -1,6 +1,10 @@
 // Vista "Configuración" del MODO REAL (fase 4): tarifa del servidor,
 // conexión, modo demo. La tarifa se cambia SOLO con rol admin y el servidor
 // valida; aquí se muestra la última que devolvió.
+//
+// Organizada por categorías: Tarifa · Catálogo · Apariencia · Conexión y
+// respaldo. Todas las secciones se renderizan (la barra de categorías lleva
+// a cada una); así los selectores y pruebas existentes siguen funcionando.
 
 import type { EstadoReal } from "../lib/real";
 import {
@@ -40,7 +44,7 @@ function htmlSeccionCatalogo(e: EstadoReal, esAdmin: boolean): string {
         <h2>${icono("lista", 16)} Catálogo de productos (Excel)</h2>
         <p class="desc">El servidor de esta PC importa <b>catalogo.xlsx</b> (Código · Descripción · Precio en Bs.) y lo guarda en su base. Las cajas consultan el mismo catálogo por la LAN; no hace falta tener Excel instalado.</p>
         ${
-          c && c.importado_en
+          c && yaImportado
             ? `<div class="catalogo-estado">
             <span class="chip">${icono("check", 11)} ${c.productos} productos</span>
             <span class="chip">${icono("reloj", 11)} Última importación: ${fecha(c.importado_en)}</span>
@@ -76,20 +80,20 @@ function htmlSeccionCatalogo(e: EstadoReal, esAdmin: boolean): string {
             <input id="cat-ruta" type="text" data-campo="cat_ruta" value="${escapar(ruta)}" placeholder="C:\\NicePanel\\catalogo.xlsx" spellcheck="false" ${esAdmin ? "" : "disabled"} />
           </div>
         </div>
-        <div class="form-grid">
+        <div class="form-grid" style="margin-top:12px">
           <div class="campo"><label for="cat-cod">Columna «Código» (nº)</label><input id="cat-cod" type="number" min="1" step="1" data-campo="cat_cod" value="${(mapeo?.codigo ?? 0) + 1}" ${esAdmin ? "" : "disabled"} /></div>
           <div class="campo"><label for="cat-desc">Columna «Descripción» (nº)</label><input id="cat-desc" type="number" min="1" step="1" data-campo="cat_desc" value="${(mapeo?.descripcion ?? 1) + 1}" ${esAdmin ? "" : "disabled"} /></div>
           <div class="campo"><label for="cat-precio">Columna «Precio» (nº)</label><input id="cat-precio" type="number" min="1" step="1" data-campo="cat_precio" value="${(mapeo?.precio ?? 2) + 1}" ${esAdmin ? "" : "disabled"} /></div>
         </div>
-        <p class="desc">Si tu Excel tiene otros encabezados, ajusta los números de columna (1 = primera columna). El código se guarda como texto: conserva ceros iniciales (000101).</p>
+        <p class="desc" style="margin-top:10px">Si tu Excel tiene otros encabezados, ajusta los números de columna (1 = primera columna). El código se guarda como texto: conserva ceros iniciales (000101).</p>
         <div class="fila-botones">
           <button class="btn btn-primario chico" data-accion="cat-importar" ${esAdmin ? "" : "disabled"}>${icono("check", 13)} Importar catálogo</button>
           <button class="btn btn-secundario chico" data-accion="cat-actualizar" ${esAdmin ? "" : "disabled"}>${icono("refrescar", 13)} Actualizar catálogo</button>
           <button class="btn btn-secundario chico" data-accion="cat-forzar" ${esAdmin ? "" : "disabled"} title="Reimporta aunque el archivo no haya cambiado">${icono("rayo", 13)} Reimportar forzado</button>
-          <button class="btn btn-ghost chico" data-accion="cat-plantilla" ${esAdmin ? "" : "disabled"}>${icono("lista", 13)} Descargar plantilla</button>
+          <button class="btn btn-ghost chico" data-accion="cat-plantilla" ${esAdmin ? "" : "disabled"}>${icono("descargar", 13)} Descargar plantilla</button>
           <button class="btn btn-ghost chico" data-accion="cat-refrescar">${icono("refrescar", 13)} Refrescar estado</button>
         </div>
-        <p class="desc">Cuando reemplaces <b>catalogo.xlsx</b> en la carpeta, el servidor lo detecta solo (cada ~10 s) y lo importa de forma atómica si es válido. Si el archivo está dañado o bloqueado por Excel, se conserva el último catálogo válido.</p>
+        <p class="desc" style="margin-top:10px">Cuando reemplaces <b>catalogo.xlsx</b> en la carpeta, el servidor lo detecta solo (cada ~10 s) y lo importa de forma atómica si es válido. Si el archivo está dañado o bloqueado por Excel, se conserva el último catálogo válido.</p>
       </section>`;
 }
 
@@ -105,9 +109,14 @@ export function crearVistaConfigReal(e: EstadoReal): VistaReal {
       e.token && t
         ? `
       <section class="panel">
-        <h2>Tarifa vigente en el servidor</h2>
+        <h2>${icono("dinero", 16)} Tarifa vigente en el servidor</h2>
         <p class="desc">Se aplica a las sesiones que se inicien desde ahora; las ya activas conservan su tarifa congelada.</p>
-        <div class="form-grid">
+        <div class="previa">
+          <span>${icono("dinero", 14)} <b>${formatearBs(t.precio_bloque_ves)}</b> cada ${t.minutos_bloque} min</span>
+          <span>${icono("reloj", 14)} Tolerancia ${t.tolerancia_min} min</span>
+          <span>${icono("rayo", 14)} Mínimo ${formatearBs(t.minimo_ves)}</span>
+        </div>
+        <div class="form-grid" style="margin-top:12px">
           <div class="campo"><label>Precio por bloque (Bs.)</label><input type="number" min="1" step="1" data-campo="r_precio" value="${t.precio_bloque_ves}" ${esAdmin ? "" : "disabled"} /></div>
           <div class="campo"><label>Minutos por bloque</label><input type="number" min="1" step="1" data-campo="r_bloque" value="${t.minutos_bloque}" ${esAdmin ? "" : "disabled"} /></div>
           <div class="campo"><label>Tolerancia (min)</label><input type="number" min="0" step="1" data-campo="r_tol" value="${t.tolerancia_min}" ${esAdmin ? "" : "disabled"} /></div>
@@ -117,9 +126,9 @@ export function crearVistaConfigReal(e: EstadoReal): VistaReal {
           <button class="btn btn-primario chico" data-accion="aplicar-tarifa-real" ${esAdmin ? "" : "disabled"}>${icono("check", 13)} Aplicar tarifa en el servidor</button>
           <button class="btn btn-secundario chico" data-accion="refrescar-estado">${icono("refrescar", 13)} Refrescar</button>
         </div>
-        ${esAdmin ? "" : `<p class="desc">Solo el rol <b>admin</b> puede cambiar la tarifa.</p>`}
+        ${esAdmin ? "" : `<p class="desc" style="margin-top:10px">Solo el rol <b>admin</b> puede cambiar la tarifa.</p>`}
       </section>`
-        : `<section class="panel"><h2>Tarifa</h2><p class="desc">Inicia sesión en el Panel para ver la tarifa vigente del servidor.</p></section>`;
+        : `<section class="panel"><h2>${icono("dinero", 16)} Tarifa</h2><p class="desc">Inicia sesión en el Panel para ver la tarifa vigente del servidor.</p></section>`;
 
     return `
       <div class="banner-demo" role="note">${icono("info", 15)}<span><b>${
@@ -130,34 +139,45 @@ export function crearVistaConfigReal(e: EstadoReal): VistaReal {
           : "los datos son del servidor LAN y se guardan en su base SQLite."
       }</span></div>
 
-      <section class="panel">
-        <h2>${icono("wifi", 16)} Conexión</h2>
-        <p class="desc">Servidor: <b>${e.cfg.servidor || "sin configurar"}</b> · Usuario: <b>${e.cfg.usuario || "—"}</b> · Rol: <b>${e.rol ?? "—"}</b></p>
-        <div class="fila-botones">
-          <button class="btn btn-secundario chico" data-accion="ir-real">${icono("plug", 13)} Volver a modo real</button>
-          <button class="btn btn-ghost chico" data-accion="ir-demo">${icono("alerta", 13)} Ir al modo demo</button>
+      <nav class="cat-nav" aria-label="Categorías de configuración">
+        <button class="cat-btn activo" type="button" data-cat-ir="cat-tarifa">${icono("dinero", 14)} Tarifa</button>
+        <button class="cat-btn" type="button" data-cat-ir="cat-catalogo">${icono("lista", 14)} Catálogo XLSX</button>
+        <button class="cat-btn" type="button" data-cat-ir="cat-apariencia">${icono("monitor", 14)} Apariencia</button>
+        <button class="cat-btn" type="button" data-cat-ir="cat-conexion">${icono("wifi", 14)} Conexión y respaldo</button>
+      </nav>
+
+      <div class="cat-secciones">
+        <div class="cat-seccion" id="cat-tarifa">${tarifaBlock}</div>
+
+        <div class="cat-seccion" id="cat-catalogo">${htmlSeccionCatalogo(e, esAdmin)}</div>
+
+        <div class="cat-seccion" id="cat-apariencia">${htmlSeccionTema("tema-real")}</div>
+
+        <div class="cat-seccion cat-grupo" id="cat-conexion">
+          <section class="panel">
+            <h2>${icono("wifi", 16)} Conexión</h2>
+            <p class="desc">Servidor: <b>${e.cfg.servidor || "sin configurar"}</b> · Usuario: <b>${e.cfg.usuario || "—"}</b> · Rol: <b>${e.rol ?? "—"}</b></p>
+            <div class="fila-botones" style="margin-top:0">
+              <button class="btn btn-secundario chico" data-accion="ir-real">${icono("plug", 13)} Volver a modo real</button>
+              <button class="btn btn-ghost chico" data-accion="ir-demo">${icono("alerta", 13)} Ir al modo demo</button>
+            </div>
+          </section>
+
+          <section class="panel">
+            <h2>${icono("escudo", 16)} Respaldo y auditoría</h2>
+            <p class="desc">El respaldo de la base se hace en el servidor (VACUUM INTO). Desde aquí puedes pedir uno indicando la ruta local de la PC principal.</p>
+            <div class="form-grid">
+              <div class="campo">
+                <label for="r-respaldo">Ruta del respaldo (absoluta, en la PC principal)</label>
+                <input id="r-respaldo" type="text" data-campo="r_respaldo" placeholder="C:\\NicePanel\\backups\\nice-panel-2026-12-22.db" spellcheck="false" />
+              </div>
+            </div>
+            <div class="fila-botones">
+              <button class="btn btn-secundario chico" data-accion="respaldar">${icono("escudo", 13)} Crear respaldo</button>
+            </div>
+          </section>
         </div>
-      </section>
-
-      ${htmlSeccionTema("tema-real")}
-
-      ${tarifaBlock}
-
-      ${htmlSeccionCatalogo(e, esAdmin)}
-
-      <section class="panel">
-        <h2>Respaldo y auditoría</h2>
-        <p class="desc">El respaldo de la base se hace en el servidor (VACUUM INTO). Desde aquí puedes pedir uno indicando la ruta local de la PC principal.</p>
-        <div class="form-grid">
-          <div class="campo">
-            <label for="r-respaldo">Ruta del respaldo (absoluta, en la PC principal)</label>
-            <input id="r-respaldo" type="text" data-campo="r_respaldo" placeholder="C:\\NicePanel\\backups\\nice-panel-2026-12-22.db" spellcheck="false" />
-          </div>
-        </div>
-        <div class="fila-botones">
-          <button class="btn btn-secundario chico" data-accion="respaldar">${icono("escudo", 13)} Crear respaldo</button>
-        </div>
-      </section>`;
+      </div>`;
   }
 
   function montar(raiz: HTMLElement) {
@@ -173,6 +193,13 @@ export function crearVistaConfigReal(e: EstadoReal): VistaReal {
     manejadores.push(() => raiz.removeEventListener("change", alCambioTema));
 
     const alClic = async (ev: Event) => {
+      const cat = (ev.target as HTMLElement).closest("[data-cat-ir]") as HTMLElement | null;
+      if (cat) {
+        const destino = raiz.querySelector<HTMLElement>(`#${cat.dataset.catIr}`);
+        raiz.querySelectorAll<HTMLElement>(".cat-btn").forEach((b) => b.classList.toggle("activo", b === cat));
+        destino?.scrollIntoView({ block: "start" });
+        return;
+      }
       const el = (ev.target as HTMLElement).closest("[data-accion]") as HTMLElement | null;
       if (!el) return;
       const accion = el.dataset.accion;
