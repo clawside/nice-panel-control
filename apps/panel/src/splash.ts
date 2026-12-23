@@ -69,6 +69,7 @@ export function crearSplash(opts: SplashOpciones): void {
   raiz.setAttribute("role", "status");
   raiz.setAttribute("aria-live", "polite");
   raiz.innerHTML = `
+    <div class="splash-rejilla" aria-hidden="true"></div>
     <div class="splash-tarjeta">
       <div class="splash-pantalla" id="splash-pantalla">
         <div class="splash-logo" id="splash-logo" aria-hidden="true">${cargarLogo()}</div>
@@ -91,7 +92,7 @@ export function crearSplash(opts: SplashOpciones): void {
         <button class="btn btn-primario chico" id="splash-reintentar">Reintentar</button>
         <button class="btn btn-secundario chico" id="splash-local">Continuar en modo local</button>
       </div>
-      <div class="splash-nota">Modo demo · sin servidor · marca provisional</div>
+      <div class="splash-nota">100% local · sin Internet · v0.1.0</div>
     </div>`;
   document.body.appendChild(raiz);
 

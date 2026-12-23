@@ -17,6 +17,7 @@ export function toast(mensaje: string, tipo: "ok" | "info" = "ok") {
   }
   const el = document.createElement("div");
   el.className = `toast ${tipo}`;
+  el.setAttribute("role", "status");
   el.innerHTML = `${icono(tipo === "ok" ? "check" : "info", 14)}<span>${escapar(mensaje)}</span>`;
   zona.appendChild(el);
   window.setTimeout(() => el.remove(), 3600);

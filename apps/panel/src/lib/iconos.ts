@@ -5,7 +5,8 @@ export type NombreIcono =
   | "monitor" | "reloj" | "ajustes" | "escudo" | "alerta" | "info"
   | "play" | "cuadrado" | "desconectar" | "conectar" | "refrescar"
   | "check" | "x" | "wifi" | "wifi-off" | "lista" | "rayo" | "usuarios" | "plug"
-  | "historial" | "dinero" | "candado" | "chip";
+  | "historial" | "dinero" | "candado" | "chip"
+  | "panel" | "chevron" | "buscar" | "filtrar" | "calendario" | "descargar" | "terminal" | "llave";
 
 const TRAZOS: Record<NombreIcono, string> = {
   monitor: '<rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/>',
@@ -31,6 +32,14 @@ const TRAZOS: Record<NombreIcono, string> = {
   dinero: '<rect x="2" y="6" width="20" height="12" rx="2"/><circle cx="12" cy="12" r="2"/><path d="M6 12h.01M18 12h.01"/>',
   candado: '<rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>',
   chip: '<rect x="4" y="4" width="16" height="16" rx="2"/><path d="M9 9h6v6H9zM9 2v2M15 2v2M9 20v2M15 20v2M2 9h2M2 15h2M20 9h2M20 15h2"/>',
+  panel: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/>',
+  chevron: '<path d="m15 18-6-6 6-6"/>',
+  buscar: '<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>',
+  filtrar: '<path d="M22 3H2l8 9.46V19l4 2v-8.54z"/>',
+  calendario: '<rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/>',
+  descargar: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/>',
+  terminal: '<path d="m4 17 6-6-6-6M12 19h8"/>',
+  llave: '<circle cx="7.5" cy="15.5" r="4.5"/><path d="m10.7 12.3 9.3-9.3M17 6l3 3M14 9l2 2"/>',
 };
 
 /** Devuelve el SVG de un icono de 24×24 con trazo actual. */

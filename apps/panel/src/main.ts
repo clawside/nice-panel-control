@@ -6,7 +6,7 @@ import "./estilos/splash.css";
 // splash, para que no haya destello blanco al arrancar en modo oscuro.
 import { aplicarTemaGuardado, suscribirTema, getTema, etiquetaTema } from "./lib/tema";
 aplicarTemaGuardado();
-import { ahoraSim, finalizarPC, getEstado, iniciarPC, navegar, suscribir, guardarDemo } from "./lib/estado";
+import { actualizar, ahoraSim, finalizarPC, getEstado, iniciarPC, navegar, suscribir, guardarDemo } from "./lib/estado";
 import { calcular, formatearBs } from "./lib/tarifa";
 import { icono } from "./lib/iconos";
 import { toast, escapar } from "./lib/avisos";
@@ -24,7 +24,7 @@ import type { VistaPanel } from "./vistas/panel";
 import type { EstadoApp } from "./lib/estado";
 
 // ---------------------------------------------------------------------------
-// Shell: barra lateral fija + cabecera + vista activa.
+// Shell: barra lateral plegable + cabecera + vista activa.
 //
 // Dos modos EXCLUYENTES:
 //   - REAL (por defecto): datos del servidor LAN vía Rust (TLS con huella).
@@ -36,14 +36,40 @@ const app = document.getElementById("app")!;
 
 document.title = "Nice Panel Control · Nice Photo Store";
 
+// Preferencia de barra plegada (solo UI local del panel).
+const CLAVE_BARRA = "nice-panel-barra";
+function leerBarraPlegada(): boolean {
+  try {
+    return localStorage.getItem(CLAVE_BARRA) === "plegada";
+  } catch {
+    return false;
+  }
+}
+function guardarBarraPlegada(plegada: boolean) {
+  try {
+    localStorage.setItem(CLAVE_BARRA, plegada ? "plegada" : "abierta");
+  } catch {
+    /* sin localStorage: solo afecta a esta sesión */
+  }
+}
+
+function horaTexto(): string {
+  const d = new Date();
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+
 app.innerHTML = `
-  <div class="app-shell">
+  <div class="app-shell" id="shell">
     <aside class="barra" aria-label="Navegación principal">
       <div class="marca">
         <span class="marca-icono" aria-hidden="true">${cargarLogo()}</span>
         <span class="marca-texto"><strong>${MARCA_APP}</strong><span>Nice Photo Store</span></span>
+        <button class="barra-toggle" id="barra-toggle" type="button" aria-label="Plegar barra lateral" aria-expanded="true" title="Plegar barra lateral (Ctrl+B)">
+          ${icono("panel", 16)}
+        </button>
       </div>
-      <nav class="nav" id="nav"></nav>
+      <nav class="nav" id="nav" aria-label="Secciones"></nav>
       <div class="pie-barra" id="pie-barra"></div>
     </aside>
     <main class="contenido">
@@ -54,11 +80,27 @@ app.innerHTML = `
   </div>
 `;
 
+const shell = document.getElementById("shell")!;
+const btnBarra = document.getElementById("barra-toggle")!;
 const nav = document.getElementById("nav")!;
 const pieBarra = document.getElementById("pie-barra")!;
 const cabecera = document.getElementById("cabecera")!;
 const vistaRaiz = document.getElementById("vista")!;
 const pie = document.getElementById("pie")!;
+
+let barraPlegada = leerBarraPlegada();
+function aplicarBarra(plegada: boolean) {
+  shell.classList.toggle("barra-plegada", plegada);
+  btnBarra.setAttribute("aria-expanded", String(!plegada));
+  btnBarra.setAttribute("aria-label", plegada ? "Expandir barra lateral" : "Plegar barra lateral");
+  btnBarra.title = plegada ? "Expandir barra lateral (Ctrl+B)" : "Plegar barra lateral (Ctrl+B)";
+}
+aplicarBarra(barraPlegada);
+btnBarra.addEventListener("click", () => {
+  barraPlegada = !barraPlegada;
+  guardarBarraPlegada(barraPlegada);
+  aplicarBarra(barraPlegada);
+});
 
 type VistaActiva = VistaPanel | VistaReal;
 
@@ -69,6 +111,9 @@ let huellaVista = "";
 
 /** Confirmación de finalización en el modo real (id de la PC). */
 let confirmandoReal: string | null = null;
+
+/** PC seleccionada con clic o teclas 1-4 (solo UI, para atajos). */
+let pcSeleccionada: string | null = null;
 
 function huellaDemo(e: EstadoApp): string {
   return JSON.stringify({ nav: e.navegacion, pcs: e.pcs, hist: e.historial, tar: e.tarifa, desf: e.desfaseSimMs, conf: e.confirmando });
@@ -118,34 +163,36 @@ function pintarNav() {
     },
     { id: "config" as const, texto: "Configuración", ico: "ajustes" as const, cuenta: undefined as number | undefined },
   ];
-  nav.innerHTML = items
-    .map(
-      (it) => `
-      <button class="nav-item ${actual === it.id ? "activo" : ""}" data-nav="${it.id}" ${actual === it.id ? 'aria-current="page"' : ""}>
-        <span class="ico">${icono(it.ico, 17)}</span>${it.texto}
+  nav.innerHTML = `
+    <div class="nav-seccion" aria-hidden="true">Operación</div>
+    ${items
+      .map(
+        (it) => `
+      <button class="nav-item ${actual === it.id ? "activo" : ""}" data-nav="${it.id}" ${actual === it.id ? 'aria-current="page"' : ""} title="${it.texto}">
+        <span class="ico">${icono(it.ico, 17)}</span><span class="nav-texto">${it.texto}</span>
         ${it.cuenta ? `<span class="cuenta">${it.cuenta}</span>` : ""}
       </button>`,
-    )
-    .join("");
+      )
+      .join("")}`;
 }
 
 function pintarPieBarra() {
   const r = getReal();
   if (r.modo === "demo") {
     pieBarra.innerHTML = `
-      <span class="demo-tag">${icono("alerta", 11)} Modo demo</span>
-      <span>Datos simulados · sin servidor</span>
-      <button class="btn btn-ghost chico" data-accion-global="ir-real" style="margin-top:6px">${icono("plug", 12)} Volver a modo real</button>`;
+      <span class="demo-tag ante-tag">${icono("alerta", 11)} <span class="pie-texto">Modo demo</span></span>
+      <span class="pie-texto">Datos simulados · sin servidor</span>
+      <button class="btn btn-ghost chico" data-accion-global="ir-real" title="Volver a modo real">${icono("plug", 12)}<span class="nav-texto"> Volver a modo real</span></button>`;
   } else {
     const conectado = r.token != null && r.estado != null;
     const sinRed = r.errorRed != null;
     pieBarra.innerHTML = `
-      <span class="demo-tag ${conectado ? "ok" : sinRed ? "err" : ""}">${icono(conectado ? "wifi" : sinRed ? "wifi-off" : "info", 11)} ${conectado ? "Servidor LAN" : sinRed ? "Sin conexión" : "Modo real"}</span>
-      <span>${conectado ? escapar(r.cfg.servidor || "") : "Configura el servidor en el Panel"}</span>
+      <span class="demo-tag ${conectado ? "ok" : sinRed ? "err" : ""}">${icono(conectado ? "wifi" : sinRed ? "wifi-off" : "info", 11)} <span class="pie-texto">${conectado ? "Servidor LAN" : sinRed ? "Sin conexión" : "Modo real"}</span></span>
+      <span class="pie-texto pie-servidor" title="${escapar(conectado ? r.cfg.servidor || "" : "")}">${conectado ? escapar(r.cfg.servidor || "") : "Configura el servidor en el Panel"}</span>
       ${
         r.token
-          ? `<button class="btn btn-ghost chico" data-accion-global="salir" style="margin-top:6px">${icono("candado", 12)} Cerrar sesión</button>`
-          : `<button class="btn btn-ghost chico" data-accion-global="ir-demo" style="margin-top:6px">${icono("alerta", 12)} Usar modo demo</button>`
+          ? `<button class="btn btn-ghost chico" data-accion-global="salir" title="Cerrar sesión">${icono("candado", 12)}<span class="nav-texto"> Cerrar sesión</span></button>`
+          : `<button class="btn btn-ghost chico" data-accion-global="ir-demo" title="Usar modo demo">${icono("monitor", 12)}<span class="nav-texto"> Usar modo demo</span></button>`
       }`;
   }
 }
@@ -173,29 +220,32 @@ function pintarCabecera() {
   let pills: string;
   if (r.modo === "demo") {
     pills = `
-      <span class="pill">${icono("alerta", 13)} Servidor <b>· demo sin conexión</b></span>
+      <span class="pill pill-servidor">${icono("alerta", 13)} Servidor <b>· demo sin conexión</b></span>
       <span class="pill pill-demo">${icono("alerta", 13)} Datos simulados</span>`;
   } else if (r.errorRed) {
     pills = `
-      <span class="pill pill-demo">${icono("wifi-off", 13)} Sin conexión <b>· ${escapar(r.errorRed.slice(0, 40))}</b></span>`;
+      <span class="pill pill-servidor err">${icono("wifi-off", 13)} Sin conexión <b>· ${escapar(r.errorRed.slice(0, 40))}</b></span>`;
   } else if (r.token && r.estado) {
     const seg = r.ultimoSondeo != null ? Math.max(0, Math.floor((Date.now() - r.ultimoSondeo) / 1000)) : null;
+    const rolTxt = r.rol === "admin" ? "Administrador" : r.rol === "operador" ? "Operador" : (r.rol ?? "");
     pills = `
-      <span class="pill">${icono("wifi", 13)} Servidor <b>· ${escapar(r.cfg.servidor)}</b></span>
-      <span class="pill">${icono("usuarios", 13)} ${escapar(r.cfg.usuario)} <b>· ${escapar(r.rol ?? "")}</b></span>
-      ${seg != null ? `<span class="pill">${icono("reloj", 13)} hace <b>${seg} s</b></span>` : ""}`;
+      <span class="pill pill-servidor ok" title="Conexión LAN activa">${icono("wifi", 13)} Servidor <b>· ${escapar(r.cfg.servidor)}</b></span>
+      <span class="pill" title="Usuario y rol de la sesión">${icono("usuarios", 13)} ${escapar(r.cfg.usuario)} <b>· ${escapar(rolTxt)}</b></span>
+      ${seg != null ? `<span class="pill" title="Último sondeo correcto">${icono("reloj", 13)} hace <b>${seg} s</b></span>` : ""}`;
   } else {
     pills = `
-      <span class="pill">${icono("wifi", 13)} Servidor <b>· sin sesión</b></span>`;
+      <span class="pill pill-servidor">${icono("wifi", 13)} Servidor <b>· sin sesión</b></span>`;
   }
   // Pill informativa del tema activo (claro / oscuro / sistema).
   const temaPill = `<span class="pill pill-tema" title="Tema de la interfaz (se cambia en Configuración)">${icono("monitor", 13)} ${escapar(etiquetaTema(getTema()))}</span>`;
+  // Reloj local: se actualiza cada segundo sin repintar la vista.
+  const relojPill = `<span class="pill pill-reloj" title="Hora local">${icono("reloj", 13)}<b id="reloj-cab">${horaTexto()}</b></span>`;
   cabecera.innerHTML = `
-    <div>
+    <div class="cabecera-titulo">
       <h1>${t.titulo}</h1>
       <p>${t.sub}</p>
     </div>
-    <div class="cabecera-der">${pills}${temaPill}</div>`;
+    <div class="cabecera-der">${pills}${temaPill}${relojPill}</div>`;
 }
 
 function crearVista(): VistaActiva {
@@ -225,19 +275,38 @@ function pintarVista() {
 function pintarPie() {
   const r = getReal();
   const d = getEstado();
+  const atajos =
+    d.navegacion === "panel"
+      ? `<span class="pie-atajos" aria-hidden="true"><span><span class="kbd">1</span>–<span class="kbd">4</span> PC</span><span><span class="kbd">Enter</span> iniciar</span><span><span class="kbd">F</span> finalizar</span><span><span class="kbd">C</span> cuenta</span><span><span class="kbd">Esc</span> cerrar</span></span>`
+      : "";
   if (r.modo === "demo") {
     const total = d.historial.reduce((a, s) => a + s.importe_ves, 0);
-    pie.innerHTML = `<span>Nice Panel Control · modo demo (datos simulados) · v0.1.0</span><span>Historial: ${d.historial.length} sesiones · ${formatearBs(total)} (simulado)</span>`;
+    pie.innerHTML = `<span>Nice Panel Control · modo demo (datos simulados) · v0.1.0</span>${atajos}<span>Historial: ${d.historial.length} sesiones · ${formatearBs(total)} (simulado)</span>`;
   } else {
     const h = r.historial;
     const total = h.reduce((a, s) => a + s.importe_ves, 0);
-    pie.innerHTML = `<span>Nice Panel Control · v0.1.0 · servidor LAN</span><span>${r.token ? `Historial: ${h.length} sesiones · ${formatearBs(total)}` : "Sin sesión de administrador"}</span>`;
+    pie.innerHTML = `<span>Nice Panel Control · v0.1.0 · servidor LAN</span>${atajos}<span>${r.token ? `Historial: ${h.length} sesiones · ${formatearBs(total)}` : "Sin sesión de administrador"}</span>`;
   }
+}
+
+function aplicarSeleccion() {
+  document.querySelectorAll<HTMLElement>(".pc-demo").forEach((el) => {
+    const sel = pcSeleccionada != null && el.dataset.pc === pcSeleccionada;
+    el.classList.toggle("seleccionada", sel);
+    if (sel) el.setAttribute("data-seleccionada", "true");
+    else el.removeAttribute("data-seleccionada");
+  });
+}
+
+function seleccionarPc(id: string | null) {
+  pcSeleccionada = id;
+  aplicarSeleccion();
 }
 
 function refrescar() {
   const r = getReal();
   const d = getEstado();
+  if (d.navegacion !== "panel") pcSeleccionada = null;
   pintarNav();
   pintarCabecera();
   pintarPieBarra();
@@ -248,6 +317,7 @@ function refrescar() {
   if (cambioAlgo) {
     const foco = (document.activeElement as HTMLElement | null)?.dataset?.campo ?? null;
     pintarVista();
+    aplicarSeleccion();
     if (foco) {
       const el = vistaRaiz.querySelector<HTMLInputElement>(`[data-campo="${foco}"]`);
       el?.focus();
@@ -259,6 +329,16 @@ function refrescar() {
 nav.addEventListener("click", (ev) => {
   const el = (ev.target as HTMLElement).closest("[data-nav]") as HTMLElement | null;
   if (el) navegar(el.dataset.nav as EstadoApp["navegacion"]);
+});
+
+// Selección de estación con clic en la tarjeta (fuera de botones/campos).
+document.addEventListener("click", (ev) => {
+  const target = ev.target as HTMLElement | null;
+  if (!target) return;
+  const card = target.closest<HTMLElement>(".pc-demo");
+  if (!card) return;
+  if (target.closest("button, a, input, select, textarea, label")) return;
+  seleccionarPc(card.dataset.pc ?? null);
 });
 
 // Acciones globales del pie de la barra lateral (cambio de modo / cierre de sesión).
@@ -284,6 +364,106 @@ document.addEventListener("click", async (ev) => {
 (window as unknown as Record<string, unknown>).__niceCuentaActual = () => getReal().cuenta;
 (window as unknown as Record<string, unknown>).__niceIrReal = () => cambiarModo("real");
 
+/** Busca un botón de acción de la tarjeta de una PC concreta. */
+function botonPcDe(accion: string, pc: string): HTMLButtonElement | null {
+  const botones = vistaRaiz.querySelectorAll<HTMLButtonElement>(`[data-accion="${accion}"]`);
+  for (const b of botones) if (b.dataset.pc === pc) return b;
+  return null;
+}
+
+/**
+ * Atajos de teclado (documentados en el pie y en la ayuda del Panel):
+ *   1–4  seleccionar PC        Enter  iniciar sesión de la PC seleccionada
+ *   F    finalizar sesión     C      abrir cuenta de consumo (modo real)
+ *   Esc  cerrar modal/panel lateral/limpiar selección
+ *   Ctrl+B  plegar/expandir barra lateral
+ * Se ignoran mientras se escribe en un formulario y cuando hay un modal o
+ * panel lateral abierto (salvo Esc). Nunca se disparan con Ctrl/Alt/Meta.
+ */
+document.addEventListener("keydown", (ev) => {
+  if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && (ev.key === "b" || ev.key === "B")) {
+    ev.preventDefault();
+    barraPlegada = !barraPlegada;
+    guardarBarraPlegada(barraPlegada);
+    aplicarBarra(barraPlegada);
+    return;
+  }
+  if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+
+  const r = getReal();
+  const d = getEstado();
+  const target = ev.target as HTMLElement | null;
+  const escribiendo =
+    !!target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT" || target.isContentEditable);
+  const enControl = !!target && (target.tagName === "BUTTON" || target.tagName === "A");
+
+  if (ev.key === "Escape") {
+    if (r.modo === "real") {
+      if (r.cuentaAbierta) {
+        ev.preventDefault();
+        void import("./lib/real").then((m) => m.cerrarCuenta());
+        return;
+      }
+      if (confirmandoReal) {
+        ev.preventDefault();
+        confirmandoReal = null;
+        refrescar();
+        return;
+      }
+    } else if (d.confirmando != null) {
+      ev.preventDefault();
+      actualizar((e) => {
+        e.confirmando = null;
+      });
+      return;
+    }
+    if (pcSeleccionada) seleccionarPc(null);
+    return;
+  }
+
+  if (escribiendo || d.navegacion !== "panel") return;
+  if (r.modo === "real" && (confirmandoReal != null || r.cuentaAbierta != null)) return;
+  if (r.modo === "demo" && d.confirmando != null) return;
+
+  if (/^[1-4]$/.test(ev.key)) {
+    const cards = vistaRaiz.querySelectorAll<HTMLElement>(".pc-demo");
+    const card = cards[Number(ev.key) - 1];
+    if (card) {
+      ev.preventDefault();
+      seleccionarPc(card.dataset.pc ?? null);
+    }
+    return;
+  }
+  if (!pcSeleccionada) return;
+  const demo = r.modo === "demo";
+
+  if (ev.key === "Enter") {
+    if (enControl) return; // deja que el botón enfocado reciba su propio Enter
+    const btn = botonPcDe(demo ? "iniciar" : "iniciar-real", pcSeleccionada);
+    if (btn) {
+      ev.preventDefault();
+      btn.click();
+    }
+    return;
+  }
+  if (ev.key === "f" || ev.key === "F") {
+    const btn = botonPcDe(demo ? "finalizar" : "finalizar-real", pcSeleccionada);
+    if (btn) {
+      ev.preventDefault();
+      btn.click();
+    }
+    return;
+  }
+  if (ev.key === "c" || ev.key === "C") {
+    if (demo) return;
+    const btn = botonPcDe("abrir-cuenta", pcSeleccionada);
+    if (btn) {
+      ev.preventDefault();
+      btn.click();
+    }
+  }
+});
+
 suscribir(refrescar);
 suscribirReal(refrescar);
 
@@ -307,9 +487,11 @@ crearSplash({
   },
 });
 
-// Cronómetro: una vez por segundo, actualiza solo textos de tiempo/monto.
+// Cronómetro y reloj de cabecera: una vez por segundo, actualiza solo textos.
 window.setInterval(() => {
   vistaMontada?.tick(vistaRaiz);
+  const reloj = document.getElementById("reloj-cab");
+  if (reloj) reloj.textContent = horaTexto();
 }, 1000);
 
 // Guardar la foto de la demo al cerrar (localStorage: no es la base real).

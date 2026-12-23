@@ -186,7 +186,7 @@ export function htmlPanelCuenta(ui: EstadoCuentaUI, cerrando: boolean): string {
         <input name="nombre" type="text" maxlength="80" placeholder="Producto o servicio (ej. agua, impresión)" required />
         <input name="cantidad" type="number" min="1" max="999" step="1" value="1" aria-label="Cantidad" required />
         <input name="precio" type="number" min="1" step="1" placeholder="Bs. unitario" aria-label="Precio unitario en Bs." required />
-        <button class="btn btn-primario chico" type="submit" ${cerrando ? "disabled" : ""}>${icono("play", 12)} Agregar</button>
+        <button class="btn btn-primario chico" type="submit" ${cerrando ? "disabled" : ""}>${icono("rayo", 12)} Agregar</button>
       </form>
       ${cerrando ? `<p class="cuenta-nota">${icono("info", 12)} Sesión cerrada: su cuenta queda congelada para cobro y pagos manuales en Saint. No se pueden agregar productos.</p>` : ""}
 

@@ -25,6 +25,7 @@ import { htmlPanelCuenta, montarPanelCuenta } from "./cuenta-panel";
 import { formatearCronometro, formatearBs } from "../lib/tarifa";
 import { icono } from "../lib/iconos";
 import { escapar, toast } from "../lib/avisos";
+import { cargarLogo, MARCA_APP } from "../lib/marca";
 import type { PcServidor, TarifaDto } from "../lib/red";
 
 const ETIQUETA: Record<string, string> = {
@@ -47,53 +48,82 @@ export interface VistaReal {
   desmontar(): void;
 }
 
+/** Número corto de estación para el monitor (PC-01 → 01). */
+function idCorto(id: string): string {
+  const digitos = id.replace(/[^0-9]/g, "");
+  return (digitos || id).slice(-2).padStart(2, "0");
+}
+
 /** Formulario de conexión al servidor (cuando no hay sesión admin). */
 function tarjetaConexion(e: EstadoReal): string {
   const cfg = e.cfg;
   const conectado = e.estado !== null;
   const sinRed = e.errorRed;
   return `
-    <section class="panel">
-      <h2>${icono("wifi", 18)} Conexión al servidor LAN</h2>
-      <p class="desc">El servidor corre en la PC administrativa principal. Escribe su dirección,
-      fija la huella SHA-256 que imprime al arrancar y entra con tu usuario admin.
-      No se usa Internet: todo va por la red local.</p>
-      <div class="form-grid">
-        <div class="campo">
-          <label for="r-servidor">Servidor (URL)</label>
-          <input id="r-servidor" type="text" data-campo="servidor" value="${escapar(cfg.servidor)}"
-                 placeholder="https://192.168.1.10:8787" spellcheck="false" />
-          <div class="ayuda">Principal: https://localhost:8787 · Secundaria: la IP de la principal.</div>
+    <div class="login-layout">
+      <aside class="login-aside" aria-label="Nice Panel Control">
+        <div class="login-marca">
+          <span class="login-marca-icono" aria-hidden="true">${cargarLogo()}</span>
+          <span class="login-marca-texto"><strong>${MARCA_APP}</strong><span>Nice Photo Store</span></span>
         </div>
-        <div class="campo">
-          <label for="r-huella">Huella SHA-256 del certificado</label>
-          <input id="r-huella" type="text" data-campo="huella" value="${escapar(cfg.huella_cert)}"
-                 placeholder="64 caracteres hex" spellcheck="false" />
-          <div class="ayuda">La imprime el servidor al arrancar. Si no coincide, el panel no conecta.</div>
+        <div class="login-claim">
+          <h2>Control de tu sala,<br /><em>sin fricción.</em></h2>
+          <p>Administra las 4 estaciones desde un solo panel: sesiones, tiempo, consumos y cobro en Saint. Todo por la red local, sin Internet.</p>
         </div>
-        <div class="campo">
-          <label for="r-usuario">Usuario admin</label>
-          <input id="r-usuario" type="text" data-campo="usuario" value="${escapar(cfg.usuario)}" spellcheck="false" />
-        </div>
-        <div class="campo">
-          <label for="r-pass">Contraseña</label>
-          <input id="r-pass" type="password" data-campo="password" placeholder="••••••••" autocomplete="off" />
-          <div class="ayuda">No se guarda en disco ni en localStorage; solo vive en memoria.</div>
-        </div>
-      </div>
-      <div class="fila-botones">
-        <button class="btn btn-secundario chico" data-accion="probar">${icono("wifi", 13)} Probar conexión</button>
-        <button class="btn btn-primario chico" data-accion="entrar">${icono("candado", 13)} Entrar</button>
-        <button class="btn btn-ghost chico" data-accion="ir-demo">${icono("alerta", 13)} Usar modo demo</button>
-      </div>
-      ${
-        sinRed
-          ? `<div class="banner-error" role="alert">${icono("alerta", 14)} ${escapar(sinRed)}</div>`
-          : conectado
-            ? `<div class="banner-ok">${icono("check", 14)} Conexión verificada: certificado con la huella fijada.</div>`
-            : ""
-      }
-    </section>`;
+        <ul class="login-puntos">
+          <li>${icono("monitor", 15)} 4 estaciones en una vista clara y en tiempo real</li>
+          <li>${icono("reloj", 15)} Cronómetro por bloques con tarifa del servidor</li>
+          <li>${icono("lista", 15)} Cuenta de consumo con escáner y catálogo XLSX</li>
+          <li>${icono("escudo", 15)} Conexión TLS verificada por huella SHA-256</li>
+        </ul>
+        <div class="login-pie"><span class="punto" aria-hidden="true"></span> Red local · sin conexión a Internet</div>
+      </aside>
+
+      <section class="panel login-panel" aria-labelledby="login-titulo">
+        <span class="etiqueta-modulo">${icono("llave", 11)} Acceso administrador · red local</span>
+        <h2 id="login-titulo">${icono("wifi", 18)} Conexión al servidor LAN</h2>
+        <p class="desc">El servidor corre en la PC administrativa principal. Escribe su dirección,
+        fija la huella SHA-256 que imprime al arrancar y entra con tu usuario admin.
+        No se usa Internet: todo va por la red local.</p>
+        <form class="login-form" data-login-form autocomplete="off" novalidate>
+          <div class="form-grid">
+            <div class="campo ancho">
+              <label for="r-servidor">Servidor (URL)</label>
+              <input id="r-servidor" type="text" data-campo="servidor" value="${escapar(cfg.servidor)}"
+                     placeholder="https://192.168.1.10:8787" spellcheck="false" />
+              <div class="ayuda">Principal: https://localhost:8787 · Secundaria: la IP de la principal.</div>
+            </div>
+            <div class="campo ancho">
+              <label for="r-huella">Huella SHA-256 del certificado</label>
+              <input id="r-huella" type="text" data-campo="huella" value="${escapar(cfg.huella_cert)}"
+                     placeholder="64 caracteres hex" spellcheck="false" />
+              <div class="ayuda">La imprime el servidor al arrancar. Si no coincide, el panel no conecta.</div>
+            </div>
+            <div class="campo">
+              <label for="r-usuario">Usuario admin</label>
+              <input id="r-usuario" type="text" data-campo="usuario" value="${escapar(cfg.usuario)}" spellcheck="false" />
+            </div>
+            <div class="campo">
+              <label for="r-pass">Contraseña</label>
+              <input id="r-pass" type="password" data-campo="password" placeholder="••••••••" autocomplete="off" />
+              <div class="ayuda">No se guarda en disco ni en localStorage; solo vive en memoria.</div>
+            </div>
+          </div>
+          <div class="fila-botones">
+            <button class="btn btn-primario chico" type="button" data-accion="entrar">${icono("candado", 13)} Entrar</button>
+            <button class="btn btn-secundario chico" type="button" data-accion="probar">${icono("wifi", 13)} Probar conexión</button>
+            <button class="btn btn-ghost chico" type="button" data-accion="ir-demo">${icono("monitor", 13)} Usar modo demo</button>
+          </div>
+        </form>
+        ${
+          sinRed
+            ? `<div class="banner-error" role="alert">${icono("alerta", 14)}<span>${escapar(sinRed)}</span></div>`
+            : conectado
+              ? `<div class="banner-ok">${icono("check", 14)}<span>Conexión verificada: certificado con la huella fijada.</span></div>`
+              : ""
+        }
+      </section>
+    </div>`;
 }
 
 function tarjetaPc(
@@ -102,6 +132,7 @@ function tarjetaPc(
   e: EstadoReal,
   confirmando: string | null,
   cuentaAbiertaPc: string | null,
+  indice: number,
 ): string {
   const est = estadoPcReal(pc);
   const sesion = pc.sesion_activa;
@@ -120,19 +151,30 @@ function tarjetaPc(
           : "Sin señal del agente (no disponible)";
 
   return `
-    <article class="pc-demo" data-pc="${escapar(pc.id)}" data-estado="${est}">
+    <article class="pc-demo" data-pc="${escapar(pc.id)}" data-estado="${est}" role="group" aria-label="Estación ${escapar(pc.nombre)} · ${ETIQUETA[est]}">
       <span class="franja-estado" aria-hidden="true"></span>
       <div class="pc-top">
-        <div>
-          <span class="pc-nombre">${escapar(pc.nombre)}</span>
-          <span class="pc-extra">${escapar(pc.id)}</span>
+        <div class="estacion-monitor" aria-hidden="true">
+          <div class="monitor-marco">
+            <div class="monitor-pantalla">
+              <span class="monitor-id">${escapar(idCorto(pc.id))}</span>
+              <span class="monitor-lineas"><i></i><i></i><i></i></span>
+            </div>
+          </div>
+          <div class="monitor-cuello"></div>
+          <div class="monitor-base"></div>
+        </div>
+        <div class="pc-id">
+          <span class="pc-nombre">${escapar(pc.nombre)}<span class="pc-tecla" title="Tecla de acceso rápido: ${indice}">${indice}</span></span>
+          <span class="pc-extra">${escapar(pc.id)} · Estación de trabajo</span>
         </div>
         <span class="estado ${est}" role="status" aria-label="Estado: ${ETIQUETA[est]}">
-          <span class="punto" aria-hidden="true"></span>${ETIQUETA[est]}
+          ${icono(ICO_ESTADA[est] ?? "info", 11)}<span>${ETIQUETA[est]}</span>
         </span>
       </div>
       <div class="pc-cuerpo">
         <div class="reloj-bloque">
+          <div class="rotulo-tiempo">Tiempo de uso</div>
           <div class="reloj-cifra" data-reloj="${escapar(pc.id)}">${formatearCronometro(ms)}</div>
           <div class="reloj-sub" data-sub="${escapar(pc.id)}">${icono(ICO_ESTADA[est] ?? "info", 13)}<span>${escapar(sub)}</span></div>
         </div>
@@ -259,13 +301,13 @@ export function crearVistaPanelReal(e: EstadoReal, confirmando: string | null): 
           : ""
       }
       <section class="resumen" aria-label="Resumen de las computadoras">
-        <div class="tarjeta-resumen"><span class="icono-caja verde">${icono("check", 16)}</span><div><div class="rotulo">Libres</div><div class="valor">${libres} de ${pcs.length}</div></div></div>
-        <div class="tarjeta-resumen"><span class="icono-caja azul">${icono("usuarios", 16)}</span><div><div class="rotulo">Ocupadas</div><div class="valor">${ocupadas} de ${pcs.length}</div></div></div>
-        <div class="tarjeta-resumen"><span class="icono-caja gris">${icono("wifi-off", 16)}</span><div><div class="rotulo">Desconectadas</div><div class="valor">${desconectadas}${interrumpidas ? ` · ${interrumpidas} interrumpida${interrumpidas === 1 ? "" : "s"}` : ""}</div></div></div>
-        <div class="tarjeta-resumen"><span class="icono-caja ambar">${icono("dinero", 16)}</span><div><div class="rotulo">En curso (según servidor)</div><div class="valor">${formatearBs(totalEnCurso)}</div></div></div>
+        <div class="tarjeta-resumen"><span class="icono-caja verde">${icono("check", 16)}</span><div class="cuerpo"><div class="rotulo">Disponibles</div><div class="valor">${libres} de ${pcs.length}</div><div class="detalle">Listas para iniciar</div></div></div>
+        <div class="tarjeta-resumen"><span class="icono-caja azul">${icono("usuarios", 16)}</span><div class="cuerpo"><div class="rotulo">Equipos activos</div><div class="valor">${ocupadas} de ${pcs.length}</div><div class="detalle">Sesiones en curso</div></div></div>
+        <div class="tarjeta-resumen"><span class="icono-caja gris">${icono("wifi-off", 16)}</span><div class="cuerpo"><div class="rotulo">Desconectadas</div><div class="valor">${desconectadas}${interrumpidas ? ` · ${interrumpidas} interrumpida${interrumpidas === 1 ? "" : "s"}` : ""}</div><div class="detalle">${desconectadas ? "Revisa el agente de la PC" : "Todas reportan señal"}</div></div></div>
+        <div class="tarjeta-resumen"><span class="icono-caja ambar">${icono("dinero", 16)}</span><div class="cuerpo"><div class="rotulo">Monto acumulado</div><div class="valor">${formatearBs(totalEnCurso)}</div><div class="detalle">En curso · según servidor</div></div></div>
       </section>
       <section class="pc-grid" aria-label="Computadoras">
-        ${pcs.map((pc) => tarjetaPc(pc, tarifa, e, confirmando, e.cuentaAbierta?.pcId ?? null)).join("")}
+        ${pcs.map((pc, i) => tarjetaPc(pc, tarifa, e, confirmando, e.cuentaAbierta?.pcId ?? null, i + 1)).join("")}
       </section>
       ${
         e.cuentaAbierta
@@ -309,8 +351,10 @@ export function crearVistaPanelReal(e: EstadoReal, confirmando: string | null): 
           toast("Completa servidor, huella, usuario y contraseña", "info");
           return;
         }
+        el.classList.add("cargando");
         await guardarConfig({ servidor, huella_cert: huella, usuario, modo_demo: false });
         const ok = await entrar(usuario, password);
+        el.classList.remove("cargando");
         if (ok) toast("Conectado al servidor");
         else toast("No se pudo iniciar sesión (revisa huella y credenciales)", "info");
         return;
@@ -318,8 +362,10 @@ export function crearVistaPanelReal(e: EstadoReal, confirmando: string | null): 
       if (accion === "probar") {
         const servidor = raiz.querySelector<HTMLInputElement>('[data-campo="servidor"]')?.value.trim() ?? "";
         const huella = raiz.querySelector<HTMLInputElement>('[data-campo="huella"]')?.value.trim() ?? "";
+        el.classList.add("cargando");
         await guardarConfig({ servidor, huella_cert: huella });
         const r = await probarConexion();
+        el.classList.remove("cargando");
         if (r) toast(`Servidor ${r.servidor_version} responde (API v${r.api_version})`);
         else toast("No conecta: revisa URL y huella del certificado", "info");
         return;
@@ -329,7 +375,9 @@ export function crearVistaPanelReal(e: EstadoReal, confirmando: string | null): 
         return;
       }
       if (accion === "reintentar") {
+        el.classList.add("cargando");
         await refrescarEstado();
+        el.classList.remove("cargando");
         return;
       }
       if (accion === "iniciar-real" && pcId) {
@@ -383,6 +431,18 @@ export function crearVistaPanelReal(e: EstadoReal, confirmando: string | null): 
     };
     raiz.addEventListener("click", alClic);
     manejadores.push(() => raiz.removeEventListener("click", alClic));
+
+    // Enter en el formulario de conexión envía «Entrar» (sin afectar el escáner).
+    const alTeclaLogin = (ev: KeyboardEvent) => {
+      if (ev.key !== "Enter") return;
+      const t = ev.target as HTMLElement | null;
+      if (!t || !t.closest("[data-login-form]")) return;
+      if (!(t instanceof HTMLInputElement)) return;
+      ev.preventDefault();
+      raiz.querySelector<HTMLButtonElement>('[data-accion="entrar"]')?.click();
+    };
+    raiz.addEventListener("keydown", alTeclaLogin);
+    manejadores.push(() => raiz.removeEventListener("keydown", alTeclaLogin));
 
     // Foco automático en «Escanear código» al abrir (o reabrir) el panel lateral.
     const escInput = raiz.querySelector<HTMLInputElement>("[data-escaner-input]");
