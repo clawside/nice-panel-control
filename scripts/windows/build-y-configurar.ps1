@@ -1,4 +1,4 @@
-# build-y-configurar.ps1 — Build completo + entorno listo en Windows 10 x64
+﻿# build-y-configurar.ps1 — Build completo + entorno listo en Windows 10 x64
 #
 # QUÉ HACE (en 1 ejecución):
 #   1) Verifica/instala prerequisitos (Rust MSVC, Node 22, VS Build Tools C++)

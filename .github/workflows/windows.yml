@@ -1,9 +1,10 @@
 name: Windows build (panel + servidor + agente)
 
-# Compila en Windows (x64 MSVC) los tres componentes de Nice Panel Control:
+# Compila en Windows (x64 MSVC) los componentes de Nice Panel Control:
 #   - Panel Tauri 2 (NSIS .exe, WebView2 offlineInstaller)
 #   - ciber-servidor.exe (servidor Rust + SQLite, TLS autofirmado)
-#   - ciber-agente.exe (agente Rust de las PC clientes)
+#   - ciber-agente.exe + nice-panel-puesto.exe (agente Rust y pantalla de puesto)
+#   - NicePanel-Agent-Setup.exe (instalador NSIS del agente: asistente + silencioso)
 #
 # El workspace tiene como `target_directory` la RAÍZ `target/`, no
 # `apps/panel/src-tauri/target/`. Las rutas se leen de `cargo metadata`.
@@ -14,6 +15,7 @@ on:
     paths:
       - "crates/**"
       - "apps/panel/**"
+      - "scripts/**"
       - ".github/workflows/windows.yml"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -63,8 +65,19 @@ jobs:
         working-directory: apps/panel
         run: npx tauri build --target x86_64-pc-windows-msvc --bundles nsis
 
-      - name: Compilar servidor y agente (release, x64 MSVC)
-        run: cargo build --release --target x86_64-pc-windows-msvc -p ciber-servidor -p ciber-agente
+      - name: Compilar servidor, agente y puesto (release, x64 MSVC, CRT estático)
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: cargo build --release --target x86_64-pc-windows-msvc -p ciber-servidor -p ciber-agente -p nice-panel-puesto
+
+      - name: Instalar NSIS (para el instalador del agente)
+        run: choco install nsis -y --no-progress
+
+      - name: Compilar NicePanel-Agent-Setup.exe (NSIS)
+        run: |
+          $td = "${{ steps.meta.outputs.target_dir }}"
+          $rel = Join-Path $td "x86_64-pc-windows-msvc\release"
+          ./scripts/windows/instalador-agente/build-instalador.ps1 -ReleaseDir $rel
 
       - name: Verificar artefactos
         shell: pwsh
@@ -77,11 +90,11 @@ jobs:
           if (-not (Get-ChildItem -Path $nsis -Filter "*.exe" -ErrorAction SilentlyContinue)) {
             throw "No se encontró el instalador NSIS en $nsis"
           }
-          foreach ($f in @("nice-panel-control.exe","ciber-servidor.exe","ciber-agente.exe")) {
+          foreach ($f in @("nice-panel-control.exe","ciber-servidor.exe","ciber-agente.exe","nice-panel-puesto.exe","NicePanel-Agent-Setup.exe")) {
             if (-not (Test-Path (Join-Path $rel $f))) { throw "No se encontró $f en $rel" }
           }
 
-      - name: Publicar artifacts (instalador + 3 binarios)
+      - name: Publicar artifacts (instalador del panel + instalador del agente + binarios)
         uses: actions/upload-artifact@v4
         with:
           name: nice-panel-control-windows
@@ -91,6 +104,8 @@ jobs:
             ${{ steps.meta.outputs.target_dir }}/x86_64-pc-windows-msvc/release/nice-panel-control.exe
             ${{ steps.meta.outputs.target_dir }}/x86_64-pc-windows-msvc/release/ciber-servidor.exe
             ${{ steps.meta.outputs.target_dir }}/x86_64-pc-windows-msvc/release/ciber-agente.exe
+            ${{ steps.meta.outputs.target_dir }}/x86_64-pc-windows-msvc/release/nice-panel-puesto.exe
+            ${{ steps.meta.outputs.target_dir }}/x86_64-pc-windows-msvc/release/NicePanel-Agent-Setup.exe
 
       - name: Nota (Windows CI no es Windows 10 real)
-        run: echo "Compilación verificada en windows-latest. La instalación/uso real en Windows 10 queda PENDIENTE (ver DOCS/PRUEBAS.md)."
+        run: echo "Compilación verificada en windows-latest. El instalador del agente (asistente y silencioso) se probó en Windows 10 real en la VM NicePanel-PC01 (ver DOCS/INSTALADOR-AGENTE.md)."

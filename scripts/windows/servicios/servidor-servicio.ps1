@@ -1,4 +1,4 @@
-# Script: servidor-servicio.ps1
+﻿# Script: servidor-servicio.ps1
 # Instala y administra ciber-servidor.exe como servicio nativo de Windows
 # (NicePanelServer) para Nice Panel Control.
 #

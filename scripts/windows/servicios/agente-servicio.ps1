@@ -45,11 +45,14 @@ function Confirmar-Admin {
   }
 }
 
+$script:SinLog = $false
+
 function Write-Log {
   param([string]$Msg)
   $ts = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
   $line = "$ts $Msg"
   Write-Host $line
+  if ($script:SinLog) { return }
   try {
     $logDir = Join-Path $DataDir "logs"
     if (-not (Test-Path $logDir)) { New-Item -ItemType Directory -Force -Path $logDir | Out-Null }
@@ -239,14 +242,22 @@ function Copiar-Binarios {
 function Asegurar-Config {
   param([string]$SidUsuario)
   $cfgPath = Join-Path $DataDir "agente.json"
+  $hayOrigen = (-not [string]::IsNullOrWhiteSpace($OrigenConfig)) -and (Test-Path $OrigenConfig)
   if (-not (Test-Path $cfgPath)) {
-    if (-not [string]::IsNullOrWhiteSpace($OrigenConfig) -and (Test-Path $OrigenConfig)) {
+    if ($hayOrigen) {
       Copy-Item -Path $OrigenConfig -Destination $cfgPath -Force
       Write-Log "  agente.json copiado desde $OrigenConfig"
     } else {
       Write-Log "  AVISO: no existe $cfgPath y no se pasó -OrigenConfig; el servicio no podrá conectar hasta crearlo"
       return
     }
+  } elseif ($hayOrigen) {
+    # El instalador acaba de enrolar la estación (token nuevo): reemplazar la
+    # configuración anterior y guardar respaldo. Reparar/actualizar no pasan
+    # -OrigenConfig, así que conservan la configuración existente.
+    try { Copy-Item -Path $cfgPath -Destination ($cfgPath + ".bak") -Force -ErrorAction SilentlyContinue } catch { }
+    Copy-Item -Path $OrigenConfig -Destination $cfgPath -Force
+    Write-Log "  agente.json reemplazado por la nueva configuración enrolada (respaldo: agente.json.bak)"
   }
   # Reescribir compacto UTF-8 sin BOM garantizando ui_sid (si se conoce el SID).
   try {
@@ -371,7 +382,13 @@ function Aplicar-PoliticasUsuario {
 }
 
 function Registrar-TareaUI {
-  if (-not (Get-LocalUser -Name $Usuario -ErrorAction SilentlyContinue)) {
+  # Comprobación de la cuenta local sin Get-LocalUser (también válido en PowerShell de 32 bits).
+  $existeUsuario = $false
+  try {
+    & net.exe user $Usuario *> $null
+    $existeUsuario = ($LASTEXITCODE -eq 0)
+  } catch { $existeUsuario = $false }
+  if (-not $existeUsuario) {
     Write-Log "  AVISO: el usuario '$Usuario' no existe; no se registra la tarea $TAREA_UI"
     return
   }
@@ -521,6 +538,8 @@ switch ($Accion) {
       }
     }
     if ($BorrarDatos) {
+      # No volver a crear el directorio de datos con más líneas de log.
+      $script:SinLog = $true
       if (Test-Path $DataDir) {
         try {
           Remove-Item -Path $DataDir -Recurse -Force -ErrorAction Stop

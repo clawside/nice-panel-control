@@ -1,4 +1,4 @@
-# Script: instalar-agente.ps1
+﻿# Script: instalar-agente.ps1
 # Instala el agente en una PC CLIENTE (Windows 10 x64, 4 GB RAM).
 # - Copia ciber-agente.exe a C:\NicePanelAgente
 # - Escribe agente.json (token emitido por el panel al "Enrolar" esa PC)

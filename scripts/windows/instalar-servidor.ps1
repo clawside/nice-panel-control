@@ -1,4 +1,4 @@
-# Script: instalar-servidor.ps1
+﻿# Script: instalar-servidor.ps1
 # Instala Nice Panel Control en la PC ADMINISTRATIVA PRINCIPAL (Windows 10 x64).
 # - Copia panel y servidor a C:\NicePanel
 # - Crea la tarea programada del servidor (arranca al iniciar sesión, sin ventana)
