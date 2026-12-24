@@ -8,7 +8,8 @@
 use crate::auth;
 use crate::consumos as dom;
 use crate::db::{self, Error};
-use axum::extract::{Path, Query, State};
+use crate::limite::Limitador;
+use axum::extract::{ConnectInfo, FromRequestParts, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -16,16 +17,20 @@ use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use ciber_protocolo::{
     AgregarConsumoReq, AnularConsumoReq, CambiarTarifaReq, CambioConsumo, CatalogoEstado,
-    CatalogoImportacion, CatalogoProducto, ConfigCatalogoReq, CorregirConsumoReq, CuentaHistorial,
-    CuentaResp, CuentaSesion, ErrorApi, EscanearReq, EscanearResp, EstadoPc, EstadoResp,
-    FinalizarSesionReq, FinalizarSesionResp, HeartbeatAgente, HeartbeatResp, IniciarSesionReq,
-    IniciarSesionResp, LoginReq, LoginResp, MarcarPagadoReq, RegistrarPagoReq, RevertirPagoReq,
-    Rol, SaludResp, SesionHistorial, TarifaDto, API_VERSION,
+    CatalogoImportacion, CatalogoProducto, CodigoEnrolamientoResp, ConfigCatalogoReq,
+    CorregirConsumoReq, CuentaHistorial, CuentaResp, CuentaSesion, ErrorApi, EscanearReq,
+    EscanearResp, EstadoPc, EstadoResp, FinalizarSesionReq, FinalizarSesionResp, HeartbeatAgente,
+    HeartbeatResp, IniciarSesionReq, IniciarSesionResp, LoginReq, LoginResp, LogoutResp,
+    MarcarPagadoReq, RegistrarPagoReq, RevertirPagoReq, Rol, SaludResp, SesionHistorial, TarifaDto,
+    VerificarCodigoResp, API_VERSION,
 };
 use ciber_tarifa::Tarifa;
 use rusqlite::Connection;
 use serde::Deserialize;
+use std::convert::Infallible;
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 pub const SERVIDOR_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -36,6 +41,49 @@ pub struct AppState {
     /// Reloj monotónico por sesión (acreditación de tiempo verificado).
     pub reloj: Mutex<db::RelojSesiones>,
     pub modo_inseguro: bool,
+    /// Limitador de intentos de login y de endpoints públicos (Fase 11).
+    pub limite: Mutex<Limitador>,
+}
+
+/// Extrae la IP del peer (si el servidor la conoce). En pruebas sin conexión
+/// real devuelve una clave fija para que los límites por IP no interfieran.
+struct IpCliente(String);
+
+impl<S: Send + Sync> FromRequestParts<S> for IpCliente {
+    type Rejection = Infallible;
+    async fn from_request_parts(parts: &mut axum::http::request::Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        let ip = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|c| c.0.ip().to_string())
+            .unwrap_or_else(|| "local".into());
+        Ok(IpCliente(ip))
+    }
+}
+
+fn respuesta_429(segundos: u64) -> Response {
+    let mut r = respuesta_error(Error::DemasiadosIntentos(format!(
+        "demasiados intentos; espere {segundos} s antes de reintentar"
+    )));
+    if let Ok(v) = axum::http::HeaderValue::from_str(&segundos.to_string()) {
+        r.headers_mut().insert(axum::http::header::RETRY_AFTER, v);
+    }
+    r
+}
+
+/// Controla y registra una petición a un endpoint público (sin token admin).
+fn gate_publico(state: &AppState, ip: &str) -> Result<(), Response> {
+    let ahora = Instant::now();
+    let mut l = state
+        .limite
+        .lock()
+        .map_err(|_| respuesta_error(Error::Base("mutex".into())))?;
+    if let Err(seg) = l.permitir_publico(ip, ahora) {
+        drop(l);
+        return Err(respuesta_429(seg));
+    }
+    l.registrar_publico(ip, ahora);
+    Ok(())
 }
 
 pub type SharedState = Arc<AppState>;
@@ -48,6 +96,7 @@ fn respuesta_error(e: Error) -> Response {
         Error::NoAutorizado(s) => (StatusCode::UNAUTHORIZED, s.clone()),
         Error::Invalido(s) => (StatusCode::BAD_REQUEST, s.clone()),
         Error::Base(s) => (StatusCode::INTERNAL_SERVER_ERROR, s.clone()),
+        Error::DemasiadosIntentos(s) => (StatusCode::TOO_MANY_REQUESTS, s.clone()),
     };
     (
         codigo,
@@ -127,16 +176,77 @@ async fn salud(State(state): State<SharedState>) -> Json<SaludResp> {
     })
 }
 
+/// Login admin (Fase 11):
+///  1) límite de intentos por cuenta / IP / global (429 + Retry-After);
+///  2) lectura del hash bajo el mutex de SQLite y liberación inmediata;
+///  3) verificación Argon2id en `spawn_blocking` (fuera del mutex y de los
+///     workers de Tokio: los heartbeats no se bloquean durante el login);
+///  4) emisión del token (y limpieza de sesiones vencidas) en un lock corto.
 async fn login(
     State(state): State<SharedState>,
+    IpCliente(ip): IpCliente,
     Json(req): Json<LoginReq>,
 ) -> Response {
     let usuario = sanitizar(req.usuario.trim(), 64);
+    if usuario.is_empty() || req.password.is_empty() || req.password.len() > 512 {
+        return respuesta_error(Error::Invalido(
+            "usuario y contraseña son obligatorios (contraseña de hasta 512 caracteres)".into(),
+        ));
+    }
+    let ahora = Instant::now();
+    {
+        let mut l = match state.limite.lock() {
+            Ok(l) => l,
+            Err(_) => return respuesta_error(Error::Base("mutex".into())),
+        };
+        if let Err(seg) = l.permitir_login(&usuario, &ip, ahora) {
+            drop(l);
+            return respuesta_429(seg);
+        }
+    }
+
+    // 2) Credenciales (lock corto).
+    let credenciales = {
+        let conn = match state.db.lock() {
+            Ok(c) => c,
+            Err(_) => return respuesta_error(Error::Base("mutex".into())),
+        };
+        match auth::buscar_credenciales(&conn, &usuario) {
+            Ok(c) => c,
+            Err(e) => return respuesta_error(e),
+        }
+    };
+
+    // 3) Argon2id fuera del mutex y de los hilos async.
+    let password = req.password;
+    let rol = credenciales.as_ref().map(|(_, r)| r.clone());
+    let verificado = tokio::task::spawn_blocking(move || match credenciales {
+        Some((hash, _)) => auth::verificar_password(&password, &hash),
+        None => {
+            // Mismo coste cuando el usuario no existe (no filtra existencia).
+            let _ = auth::verificar_password(&password, auth::hash_senuelo());
+            false
+        }
+    })
+    .await
+    .unwrap_or(false);
+
+    if !verificado {
+        if let Ok(mut l) = state.limite.lock() {
+            l.fallo_login(&usuario, &ip, ahora);
+        }
+        return respuesta_error(Error::NoAutorizado("credenciales inválidas".into()));
+    }
+    if let Ok(mut l) = state.limite.lock() {
+        l.exito_login(&usuario, &ip);
+    }
+
+    // 4) Emitir sesión.
     let conn = match state.db.lock() {
         Ok(c) => c,
         Err(_) => return respuesta_error(Error::Base("mutex".into())),
     };
-    match auth::login(&conn, &usuario, &req.password) {
+    match auth::emitir_sesion(&conn, &usuario, rol.as_deref().unwrap_or("operador")) {
         Ok(s) => Json(LoginResp {
             token: s.token,
             usuario: s.usuario,
@@ -144,6 +254,22 @@ async fn login(
             expira_en_seg: s.expira_en_seg,
         })
         .into_response(),
+        Err(e) => respuesta_error(e),
+    }
+}
+
+/// Logout: invalida el token de inmediato en el servidor.
+async fn logout(State(state): State<SharedState>, headers: HeaderMap) -> Response {
+    let token = match bearer(&headers) {
+        Some(t) => t,
+        None => return respuesta_error(Error::NoAutorizado("falta Authorization".into())),
+    };
+    let conn = match state.db.lock() {
+        Ok(c) => c,
+        Err(_) => return respuesta_error(Error::Base("mutex".into())),
+    };
+    match auth::logout(&conn, &token) {
+        Ok(_) => Json(LogoutResp { ok: true }).into_response(),
         Err(e) => respuesta_error(e),
     }
 }
@@ -350,7 +476,15 @@ async fn heartbeat(
         ));
     }
     let version = sanitizar(req.version.trim(), 32);
-    match db::heartbeat_agente(&conn, &req.pc_id, &version, Utc::now(), req.ui_activa) {
+    match db::heartbeat_agente(
+        &conn,
+        &req.pc_id,
+        &version,
+        Utc::now(),
+        req.ui_activa,
+        req.usuario_interactivo,
+        req.interfaz_lista,
+    ) {
         Ok((sesion, instruccion)) => Json(HeartbeatResp { sesion_activa: sesion, instruccion }).into_response(),
         Err(e) => respuesta_error(e),
     }
@@ -387,6 +521,10 @@ pub fn router(state: SharedState) -> Router {
     Router::new()
         .route("/api/v1/salud", get(salud))
         .route("/api/v1/auth/login", post(login))
+        .route("/api/v1/auth/logout", post(logout))
+        .route("/api/v1/agente/codigos", post(crear_codigo_enrolamiento))
+        .route("/api/v1/agente/codigos/revocar", post(revocar_codigos_enrolamiento))
+        .route("/api/v1/agente/verificar-codigo", post(verificar_codigo_enrolamiento))
         .route("/api/v1/estado", get(estado))
         .route("/api/v1/pcs/{id}", get(pc_por_id))
         .route("/api/v1/pcs/{id}/nombre", post(renombrar_pc))
@@ -410,6 +548,7 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/v1/consumos/{consumo_id}/pagar", post(marcar_consumo_pagado))
         .route("/api/v1/consumos/{consumo_id}/revertir", post(revertir_consumo_pago))
         .route("/api/v1/cuentas/{sesion_id}/pagos", post(registrar_pago))
+        .route("/api/v1/pagos/{pago_id}/recibo", post(corregir_recibo_pago_api))
         .route("/api/v1/cuentas-pendientes", get(cuentas_pendientes))
         // Catálogo de productos (fase 7): sólo el servidor de la PC principal
         // lee el XLSX; las dos cajas consultan y escanean por la API LAN.
@@ -571,16 +710,75 @@ async fn respaldar(
 }
 
 #[derive(Deserialize)]
-struct EnrolarReq {
+struct CrearCodigoReq {
+    pc_id: String,
+    #[serde(default)]
+    validez_min: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct RevocarCodReq {
     pc_id: String,
 }
 
-/// Enrola (o re-enrola) un agente para una PC: devuelve el token en claro
-/// UNA vez. Solo admin. El operador lo pega en `agente.json` de esa PC.
-async fn enrolar_agente(
+#[derive(Deserialize)]
+struct VerificarCodReq {
+    pc_id: String,
+    codigo: String,
+}
+
+#[derive(Deserialize)]
+struct EnrolarReq {
+    pc_id: String,
+    codigo: String,
+}
+
+fn mensaje_de(e: &Error) -> String {
+    match e {
+        Error::Base(s)
+        | Error::NoEncontrado(s)
+        | Error::Conflicto(s)
+        | Error::NoAutorizado(s)
+        | Error::Invalido(s)
+        | Error::DemasiadosIntentos(s) => s.clone(),
+    }
+}
+
+/// Genera un código de enrolamiento de un solo uso para una estación (admin).
+/// El código no se guarda en claro (solo su SHA-256) y caduca (15 min por
+/// defecto, máximo 60). Al crear uno nuevo se revocan los anteriores sin usar.
+async fn crear_codigo_enrolamiento(
     State(state): State<SharedState>,
     headers: HeaderMap,
-    Json(req): Json<EnrolarReq>,
+    Json(req): Json<CrearCodigoReq>,
+) -> Response {
+    let (usuario, _) = match exigir_admin_role(&state, &headers) {
+        Ok(x) => x,
+        Err(e) => return respuesta_error(e),
+    };
+    let pc = sanitizar(req.pc_id.trim(), 64);
+    let validez_seg = (req.validez_min.unwrap_or(15).clamp(1, 60) as u64) * 60;
+    let conn = match state.db.lock() {
+        Ok(c) => c,
+        Err(_) => return respuesta_error(Error::Base("mutex".into())),
+    };
+    match auth::crear_codigo_enrolamiento(&conn, &pc, &usuario, validez_seg, Utc::now()) {
+        Ok((codigo, expira_en)) => Json(CodigoEnrolamientoResp {
+            pc_id: pc,
+            codigo,
+            expira_en,
+            expira_en_seg: validez_seg,
+        })
+        .into_response(),
+        Err(e) => respuesta_error(e),
+    }
+}
+
+/// Revoca los códigos de enrolamiento sin usar de una estación (admin).
+async fn revocar_codigos_enrolamiento(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Json(req): Json<RevocarCodReq>,
 ) -> Response {
     let (_usuario, _) = match exigir_admin_role(&state, &headers) {
         Ok(x) => x,
@@ -591,7 +789,64 @@ async fn enrolar_agente(
         Ok(c) => c,
         Err(_) => return respuesta_error(Error::Base("mutex".into())),
     };
-    match auth::registrar_agente(&conn, &pc) {
+    match auth::revocar_codigos(&conn, &pc) {
+        Ok(n) => Json(serde_json::json!({"ok": true, "revocados": n})).into_response(),
+        Err(e) => respuesta_error(e),
+    }
+}
+
+/// Verifica un código de enrolamiento SIN consumirlo (Prueba de conexión del
+/// instalador). Endpoint público, con límite por IP/global.
+async fn verificar_codigo_enrolamiento(
+    State(state): State<SharedState>,
+    IpCliente(ip): IpCliente,
+    Json(req): Json<VerificarCodReq>,
+) -> Response {
+    if let Err(r) = gate_publico(&state, &ip) {
+        return r;
+    }
+    let pc = sanitizar(req.pc_id.trim(), 64);
+    let codigo = sanitizar(req.codigo.trim(), 32);
+    let conn = match state.db.lock() {
+        Ok(c) => c,
+        Err(_) => return respuesta_error(Error::Base("mutex".into())),
+    };
+    match auth::verificar_codigo_enrolamiento(&conn, &pc, &codigo, Utc::now()) {
+        Ok(exp) => Json(VerificarCodigoResp {
+            valido: true,
+            expira_en: exp,
+            detalle: None,
+        })
+        .into_response(),
+        Err(Error::NoAutorizado(s)) | Err(Error::Invalido(s)) => Json(VerificarCodigoResp {
+            valido: false,
+            expira_en: None,
+            detalle: Some(s),
+        })
+        .into_response(),
+        Err(e) => respuesta_error(e),
+    }
+}
+
+/// Enrola (o re-enrola) una estación usando un código de un solo uso. Es un
+/// endpoint público autenticado por el código (no por contraseña admin),
+/// limitado por IP/global. Emite un token PENDIENTE: el token anterior sigue
+/// siendo válido hasta que el agente nuevo haga su primer heartbeat correcto.
+async fn enrolar_agente(
+    State(state): State<SharedState>,
+    IpCliente(ip): IpCliente,
+    Json(req): Json<EnrolarReq>,
+) -> Response {
+    if let Err(r) = gate_publico(&state, &ip) {
+        return r;
+    }
+    let pc = sanitizar(req.pc_id.trim(), 64);
+    let codigo = sanitizar(req.codigo.trim(), 32);
+    let conn = match state.db.lock() {
+        Ok(c) => c,
+        Err(_) => return respuesta_error(Error::Base("mutex".into())),
+    };
+    match auth::consumir_codigo_y_crear_pendiente(&conn, &pc, &codigo, Utc::now()) {
         Ok(token) => Json(serde_json::json!({"pc_id": pc, "token": token})).into_response(),
         Err(e) => respuesta_error(e),
     }
@@ -673,7 +928,7 @@ async fn agregar_consumo(
         &sid,
         &nombre,
         req.cantidad,
-        req.precio_unitario_ves,
+        req.precio_unitario_centavos,
         &usuario,
         &key,
     ) {
@@ -702,7 +957,7 @@ async fn corregir_consumo(
         &conn,
         &cid,
         req.cantidad,
-        req.precio_unitario_ves,
+        req.precio_unitario_centavos,
         &usuario,
         motivo.as_deref(),
     ) {
@@ -794,7 +1049,40 @@ async fn registrar_pago(
         Ok(c) => c,
         Err(_) => return respuesta_error(Error::Base("mutex".into())),
     };
-    match dom::registrar_pago(&conn, &sid, req.importe_ves, referencia.as_deref(), &usuario, &key) {
+    match dom::registrar_pago(&conn, &sid, req.importe_centavos, referencia.as_deref(), &usuario, &key) {
+        Ok(r) => Json::<CuentaResp>(r).into_response(),
+        Err(e) => respuesta_error(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct CorregirReciboReq {
+    #[serde(default)]
+    referencia: Option<String>,
+    #[serde(default)]
+    motivo: Option<String>,
+}
+
+/// Corrige (auditado) la referencia/recibo de un pago ya registrado. Solo
+/// admin; exige motivo. Cualquier conflicto de unicidad se rechaza (409).
+async fn corregir_recibo_pago_api(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Path(pago_id): Path<String>,
+    Json(req): Json<CorregirReciboReq>,
+) -> Response {
+    let (usuario, _) = match exigir_admin_role(&state, &headers) {
+        Ok(x) => x,
+        Err(e) => return respuesta_error(e),
+    };
+    let pago = sanitizar(pago_id.trim(), 128);
+    let referencia = req.referencia.as_deref().map(|r| sanitizar(r.trim(), 80));
+    let motivo = sanitizar(req.motivo.as_deref().unwrap_or("").trim(), 200);
+    let conn = match state.db.lock() {
+        Ok(c) => c,
+        Err(_) => return respuesta_error(Error::Base("mutex".into())),
+    };
+    match dom::corregir_recibo_pago(&conn, &pago, referencia.as_deref(), &motivo, &usuario) {
         Ok(r) => Json::<CuentaResp>(r).into_response(),
         Err(e) => respuesta_error(e),
     }
@@ -1059,6 +1347,7 @@ pub fn estado_memoria(modo_inseguro: bool) -> SharedState {
         db: Mutex::new(conn),
         reloj: Mutex::new(db::RelojSesiones::default()),
         modo_inseguro,
+        limite: Mutex::new(Limitador::nuevo()),
     })
 }
 

@@ -85,6 +85,10 @@ pub struct ConfigAgente {
     /// instalador. Si falta, el servicio usa `AU` como fallback.
     #[serde(default)]
     pub ui_sid: Option<String>,
+    /// Fase 11: nombre de usuario estándar del puesto (p. ej. "Cyber"). Se usa
+    /// para informar al servidor si hay una sesión interactiva de ese usuario.
+    #[serde(default)]
+    pub ui_usuario: Option<String>,
 }
 
 impl Default for ConfigAgente {
@@ -98,6 +102,7 @@ impl Default for ConfigAgente {
             backoff_max_seg: 60,
             dev_insecure: false,
             ui_sid: None,
+            ui_usuario: None,
         }
     }
 }
@@ -256,7 +261,7 @@ pub async fn un_heartbeat(
     cfg: &ConfigAgente,
     ui_activa: Option<bool>,
 ) -> Result<HeartbeatResp, String> {
-    un_heartbeat_con_estado(cli, cfg, ui_activa, None).await
+    un_heartbeat_con_estado(cli, cfg, ui_activa, None, None, None).await
 }
 
 /// Manda un heartbeat con estado local opcional (`sesion_local` informativo).
@@ -265,6 +270,8 @@ pub async fn un_heartbeat_con_estado(
     cfg: &ConfigAgente,
     ui_activa: Option<bool>,
     sesion_local: Option<String>,
+    usuario_interactivo: Option<bool>,
+    interfaz_lista: Option<bool>,
 ) -> Result<HeartbeatResp, String> {
     let url = format!(
         "{}/api/v1/agente/heartbeat",
@@ -275,6 +282,8 @@ pub async fn un_heartbeat_con_estado(
         version: env!("CARGO_PKG_VERSION").to_string(),
         sesion_local,
         ui_activa,
+        usuario_interactivo,
+        interfaz_lista,
     };
     let resp = cli
         .post(&url)

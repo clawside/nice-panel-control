@@ -216,15 +216,28 @@ async fn bucle_heartbeat(
             log_svc(log, "bucle heartbeat: señal de parada recibida");
             break;
         }
-        let (conectada, confirmado) = match ui.lock() {
-            Ok(g) => (g.conectada, g.confirmado),
-            Err(_) => (false, None),
+        let (conectada, confirmado, deseado_ui) = match ui.lock() {
+            Ok(g) => (g.conectada, g.confirmado, g.deseado),
+            Err(_) => (false, None, None),
         };
+        // Fase 11: «interfaz lista» = conectada Y con ACK confirmado del
+        // estado deseado. Ella es la que habilita la PC en el servidor.
+        let interfaz_lista = conectada && deseado_ui.is_some() && confirmado == deseado_ui;
+        let usuario_int = usuario_interactivo(&cfg);
         let sesion_local = Some(format!(
             "ui={}",
             confirmado.map(|e| e.as_str()).unwrap_or("none")
         ));
-        match un_heartbeat_con_estado(&cli, &cfg, Some(conectada), sesion_local).await {
+        match un_heartbeat_con_estado(
+            &cli,
+            &cfg,
+            Some(interfaz_lista),
+            sesion_local,
+            Some(usuario_int),
+            Some(interfaz_lista),
+        )
+        .await
+        {
             Ok(resp) => {
                 let sesion = resp.sesion_activa.map(|s| s.id);
                 let instr = a_instruccion(&resp.instruccion);
@@ -315,6 +328,68 @@ async fn bucle_heartbeat(
 // ---------------------------------------------------------------------------
 // Named pipe server (Windows)
 // ---------------------------------------------------------------------------
+
+/// Fase 11: ¿hay una sesión interactiva (activa o desconectada) del usuario
+/// estándar del puesto? Se consulta la API WTS de Windows.
+fn usuario_interactivo(cfg: &ConfigAgente) -> bool {
+    #[cfg(windows)]
+    {
+        let Some(nombre) = cfg.ui_usuario.as_deref() else {
+            return false;
+        };
+        let nombre = nombre.trim();
+        if nombre.is_empty() {
+            return false;
+        }
+        use windows_sys::Win32::System::RemoteDesktop::{
+            WTSEnumerateSessionsW, WTSFreeMemory, WTSQuerySessionInformationW, WTSActive,
+            WTSDisconnected, WTSSessionInfoEx, WTSUserName, WTS_CURRENT_SERVER_HANDLE,
+            WTS_SESSION_INFOW,
+        };
+        unsafe {
+            let mut info: *mut WTS_SESSION_INFOW = std::ptr::null_mut();
+            let mut count: u32 = 0;
+            if WTSEnumerateSessionsW(WTS_CURRENT_SERVER_HANDLE, 0, 1, &mut info, &mut count) == 0 {
+                return false;
+            }
+            let mut encontrado = false;
+            for i in 0..count as usize {
+                let ses = &*info.add(i);
+                if ses.State != WTSActive && ses.State != WTSDisconnected {
+                    continue;
+                }
+                let mut buf: *mut u16 = std::ptr::null_mut();
+                let mut bytes: u32 = 0;
+                if WTSQuerySessionInformationW(
+                    WTS_CURRENT_SERVER_HANDLE,
+                    ses.SessionId,
+                    WTSUserName,
+                    &mut buf,
+                    &mut bytes,
+                ) != 0
+                    && !buf.is_null()
+                {
+                    let n = (bytes as usize / 2).saturating_sub(1);
+                    let slice = std::slice::from_raw_parts(buf, n);
+                    let user = String::from_utf16_lossy(slice);
+                    WTSFreeMemory(buf as *mut core::ffi::c_void);
+                    if user.eq_ignore_ascii_case(nombre) {
+                        encontrado = true;
+                        break;
+                    }
+                }
+            }
+            WTSFreeMemory(info as *mut core::ffi::c_void);
+            let _ = WTSSessionInfoEx;
+            encontrado
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cfg;
+        false
+    }
+}
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()

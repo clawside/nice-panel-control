@@ -33,6 +33,9 @@ pub enum EstadoPc {
     /// Sesión cuyo cierre se perdió (caída del servidor/PC). Requiere que un
     /// operador la reconcilie; no se factura más tiempo automáticamente.
     Interrumpida,
+    /// El servicio late, pero el puesto no está listo (sin usuario interactivo
+    /// o sin interfaz de puesto confirmada). No admite nuevas sesiones.
+    SinInterfaz,
 }
 
 /// Rol de un usuario administrativo.
@@ -53,6 +56,16 @@ pub struct Pc {
     pub ultimo_latido: Option<DateTime<Utc>>,
     /// Sesión activa (si `estado` es EnUso o Interrumpida).
     pub sesion_activa: Option<SesionResumen>,
+    /// Latido reciente del servicio del agente (Fase 11).
+    #[serde(default)]
+    pub servicio_conectado: bool,
+    /// Hay una sesión interactiva abierta del usuario del puesto.
+    #[serde(default)]
+    pub usuario_interactivo: bool,
+    /// La interfaz de puesto está conectada al servicio y confirmó el estado
+    /// (ACK). Solo con `interfaz_lista` la PC puede quedar Disponible.
+    #[serde(default)]
+    pub interfaz_lista: bool,
 }
 
 /// Resumen de una sesión dentro del estado de una PC.
@@ -172,6 +185,14 @@ pub struct HeartbeatAgente {
     /// marcando la sesión activa como interrumpida.
     #[serde(default)]
     pub ui_activa: Option<bool>,
+    /// Fase 11: ¿hay una sesión interactiva del usuario del puesto? (el
+    /// servicio lo comprueba en Windows con las sesiones WTS).
+    #[serde(default)]
+    pub usuario_interactivo: Option<bool>,
+    /// Fase 11: interfaz de puesto conectada Y con ACK confirmado del estado
+    /// deseado. Es el requisito real para que la PC esté disponible.
+    #[serde(default)]
+    pub interfaz_lista: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -265,6 +286,9 @@ mod tests {
                 estado: EstadoPc::Disponible,
                 ultimo_latido: Some(ahora),
                 sesion_activa: None,
+                servicio_conectado: true,
+                usuario_interactivo: true,
+                interfaz_lista: true,
             }],
         };
         let json = serde_json::to_string(&estado).unwrap();
@@ -326,9 +350,9 @@ pub struct Consumo {
     pub codigo: Option<String>,
     pub nombre: String,
     pub cantidad: u32,
-    pub precio_unitario_ves: u32,
-    /// cantidad × precio (calculado y persistido por el servidor).
-    pub importe_ves: u32,
+    pub precio_unitario_centavos: u32,
+    /// cantidad × precio en céntimos (calculado y persistido por el servidor).
+    pub importe_centavos: u32,
     pub estado: EstadoConsumo,
     pub pagado_en: Option<DateTime<Utc>>,
     pub pagado_por: Option<String>,
@@ -360,7 +384,8 @@ pub struct CambioConsumo {
 pub struct PagoSesion {
     pub id: String,
     pub sesion_id: String,
-    pub importe_ves: u32,
+    /// Importe en céntimos (entero exacto; nunca float).
+    pub importe_centavos: u32,
     pub referencia: Option<String>,
     pub registrado_por: String,
     pub registrado_en: DateTime<Utc>,
@@ -378,15 +403,15 @@ pub struct CuentaSesion {
     /// Importe del tiempo de cyber según la tarifa congelada.
     pub importe_tiempo_ves: u32,
     pub consumos: Vec<Consumo>,
-    /// Suma de consumos vigentes (pendientes + pagados; excluye anulados).
-    pub subtotal_productos_ves: u32,
-    /// importe_tiempo_ves + subtotal_productos_ves
-    pub total_ves: u32,
-    /// Pagos registrados (cobrados en Saint).
-    pub pagado_ves: u32,
+    /// Suma de consumos vigentes en céntimos (pendientes + pagados; excluye anulados).
+    pub subtotal_productos_centavos: u32,
+    /// importe_tiempo_ves * 100 + subtotal_productos_centavos
+    pub total_centavos: u32,
+    /// Pagos registrados en céntimos (cobrados en Saint).
+    pub pagado_centavos: u32,
     pub pagos: Vec<PagoSesion>,
-    /// total_ves - pagado_ves (nunca negativo).
-    pub saldo_pendiente_ves: u32,
+    /// total_centavos - pagado_centavos (nunca negativo).
+    pub saldo_pendiente_centavos: u32,
     /// Cantidad de líneas vigentes (no anuladas).
     pub productos_vigentes: u32,
     /// Resumen corto para la tarjeta: "3 productos · Bs. 450".
@@ -401,7 +426,7 @@ pub struct AgregarConsumoReq {
     pub sesion_id: String,
     pub nombre: String,
     pub cantidad: u32,
-    pub precio_unitario_ves: u32,
+    pub precio_unitario_centavos: u32,
     pub idempotency_key: String,
 }
 
@@ -412,7 +437,7 @@ pub struct CorregirConsumoReq {
     #[serde(default)]
     pub consumo_id: String,
     pub cantidad: u32,
-    pub precio_unitario_ves: u32,
+    pub precio_unitario_centavos: u32,
     pub motivo: Option<String>,
 }
 
@@ -445,7 +470,8 @@ pub struct RevertirPagoReq {
 pub struct RegistrarPagoReq {
     #[serde(default)]
     pub sesion_id: String,
-    pub importe_ves: u32,
+    /// Importe en céntimos (entero).
+    pub importe_centavos: u32,
     pub referencia: Option<String>,
     pub idempotency_key: String,
 }
@@ -468,10 +494,10 @@ pub struct CuentaHistorial {
     pub fin: Option<DateTime<Utc>>,
     pub duracion_acreditada_seg: u64,
     pub importe_tiempo_ves: u32,
-    pub subtotal_productos_ves: u32,
-    pub total_ves: u32,
-    pub pagado_ves: u32,
-    pub saldo_pendiente_ves: u32,
+    pub subtotal_productos_centavos: u32,
+    pub total_centavos: u32,
+    pub pagado_centavos: u32,
+    pub saldo_pendiente_centavos: u32,
     pub productos_vigentes: u32,
     pub estado_sesion: EstadoSesion,
 }
@@ -490,7 +516,8 @@ pub struct CuentaHistorial {
 pub struct CatalogoProducto {
     pub codigo: String,
     pub descripcion: String,
-    pub precio_ves: u32,
+    /// Precio en céntimos de bolívar (entero; p. ej. Bs. 120,50 = 12050).
+    pub precio_centavos: u32,
 }
 
 /// Mapeo de columnas del XLSX (índices 0-based).
@@ -595,3 +622,32 @@ pub struct EscanearResp {
 
 /// Alias histórico: la respuesta de escanear también se usa en `catalogo.rs`.
 pub type CatalogoRespuesta = EscanearResp;
+
+// ===========================================================================
+// Fase 11 — enrolamiento con código de un solo uso y sesiones admin
+// ===========================================================================
+
+/// Respuesta al generar un código de enrolamiento (se muestra una sola vez).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CodigoEnrolamientoResp {
+    pub pc_id: String,
+    /// Código de un solo uso, formato `XXXX-XXXX` (no se guarda en claro en
+    /// la base; se muestran 8 caracteres de 5 bits).
+    pub codigo: String,
+    pub expira_en: DateTime<Utc>,
+    pub expira_en_seg: u64,
+}
+
+/// Verificación previa de un código (no lo consume).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VerificarCodigoResp {
+    pub valido: bool,
+    pub expira_en: Option<DateTime<Utc>>,
+    pub detalle: Option<String>,
+}
+
+/// Confirmación de logout.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LogoutResp {
+    pub ok: bool,
+}

@@ -293,6 +293,7 @@ async fn correr(opts: Opts, shutdown: tokio::sync::watch::Receiver<bool>) -> Res
         db: Mutex::new(conn),
         reloj: Mutex::new(ciber_servidor::db::RelojSesiones::default()),
         modo_inseguro: opts.dev_insecure,
+        limite: Mutex::new(ciber_servidor::limite::Limitador::nuevo()),
     });
     let app = router(estado.clone());
 
@@ -382,7 +383,10 @@ async fn ejecutar_servidor(
             "ciber-servidor {SERVIDOR_VERSION} (DESARROLLO, HTTP plano) en http://{addr}"
         ));
         marcar_listo();
-        axum::serve(listener, app)
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
             .with_graceful_shutdown(esperar_apagado(shutdown))
             .await
             .map_err(|e| format!("servidor HTTP: {e}"))?;
@@ -469,7 +473,7 @@ async fn ejecutar_servidor(
     marcar_listo();
     servidor
         .handle(handle)
-        .serve(app.into_make_service())
+        .serve(app.into_make_service_with_connect_info::<std::net::SocketAddr>())
         .await
         .map_err(|e| format!("servidor TLS: {e}"))?;
     Ok(())

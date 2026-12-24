@@ -594,3 +594,20 @@ mod tests {
         assert_eq!(j, r#"{"minutos":21,"bloques":2,"importe_ves":500}"#);
     }
 }
+
+/// Formatea un importe en **céntimos** con dos decimales y separador de miles:
+/// 12050 → "Bs. 120,50"; 25000 → "Bs. 250,00".
+pub fn formatear_centavos(importe_centavos: u32) -> String {
+    let entero = importe_centavos / 100;
+    let cent = importe_centavos % 100;
+    let s = entero.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    let bytes = s.as_bytes();
+    for (i, b) in bytes.iter().enumerate() {
+        if i > 0 && (bytes.len() - i).is_multiple_of(3) {
+            out.push('.');
+        }
+        out.push(*b as char);
+    }
+    format!("Bs. {out},{cent:02}")
+}

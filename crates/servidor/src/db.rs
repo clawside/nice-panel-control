@@ -20,6 +20,7 @@ pub enum Error {
     Conflicto(String),
     NoAutorizado(String),
     Invalido(String),
+    DemasiadosIntentos(String),
 }
 
 impl std::fmt::Display for Error {
@@ -30,6 +31,7 @@ impl std::fmt::Display for Error {
             Error::Conflicto(s) => write!(f, "conflicto: {s}"),
             Error::NoAutorizado(s) => write!(f, "no autorizado: {s}"),
             Error::Invalido(s) => write!(f, "inválido: {s}"),
+            Error::DemasiadosIntentos(s) => write!(f, "demasiados intentos: {s}"),
         }
     }
 }
@@ -221,6 +223,98 @@ const MIGRACIONES: &[&str] = &[
     );
     CREATE INDEX escaneos_sesion ON escaneos(sesion_id, ts);
     "#,
+    // 4 — Fase 11: disponibilidad real (usuario interactivo / interfaz lista),
+    //     códigos de enrolamiento de un solo uso y token pendiente para
+    //     reenrolamiento transaccional.
+    r#"
+    ALTER TABLE pcs ADD COLUMN usuario_interactivo INTEGER;
+    ALTER TABLE pcs ADD COLUMN interfaz_lista INTEGER;
+    CREATE TABLE codigos_enrolamiento (
+        codigo_hash  TEXT PRIMARY KEY,
+        pc_id        TEXT NOT NULL REFERENCES pcs(id) ON DELETE CASCADE,
+        expira_en    TEXT NOT NULL,
+        usado_en     TEXT,
+        revocado     INTEGER NOT NULL DEFAULT 0,
+        creado_por   TEXT NOT NULL,
+        creado_en    TEXT NOT NULL
+    );
+    CREATE INDEX codigos_enrol_pc ON codigos_enrolamiento(pc_id);
+    ALTER TABLE agentes ADD COLUMN pendiente_hash TEXT;
+    ALTER TABLE agentes ADD COLUMN pendiente_expira TEXT;
+    "#,
+    // 5 — Fase 11: dinero en céntimos (enteros, sin float), recibos Saint
+    //     normalizados con unicidad en pagos y correcciones auditadas.
+    r#"
+    CREATE TABLE catalogo_nueva (
+        codigo          TEXT PRIMARY KEY,
+        descripcion     TEXT NOT NULL,
+        precio_centavos INTEGER NOT NULL CHECK (precio_centavos > 0),
+        actualizado_en  TEXT NOT NULL
+    );
+    INSERT INTO catalogo_nueva (codigo, descripcion, precio_centavos, actualizado_en)
+        SELECT codigo, descripcion, precio_ves * 100, actualizado_en FROM catalogo;
+    DROP TABLE catalogo;
+    ALTER TABLE catalogo_nueva RENAME TO catalogo;
+    CREATE INDEX catalogo_descripcion ON catalogo(descripcion);
+
+    CREATE TABLE consumos_nueva (
+        id                        TEXT PRIMARY KEY,
+        sesion_id                 TEXT NOT NULL REFERENCES sesiones(id) ON DELETE CASCADE,
+        nombre                    TEXT NOT NULL,
+        cantidad                  INTEGER NOT NULL CHECK (cantidad > 0),
+        precio_unitario_centavos  INTEGER NOT NULL CHECK (precio_unitario_centavos >= 0),
+        importe_centavos          INTEGER NOT NULL CHECK (importe_centavos >= 0),
+        estado                    TEXT NOT NULL DEFAULT 'pendiente'
+                                  CHECK (estado IN ('pendiente', 'pagado', 'anulado')),
+        pagado_en                 TEXT,
+        pagado_por                TEXT,
+        referencia                TEXT,
+        referencia_norm           TEXT,
+        agregado_por              TEXT NOT NULL,
+        agregado_en               TEXT NOT NULL,
+        actualizado_en            TEXT NOT NULL,
+        version                   INTEGER NOT NULL DEFAULT 1,
+        idempotencia              TEXT UNIQUE,
+        anulado_en                TEXT,
+        anulado_por               TEXT,
+        motivo_anulacion          TEXT,
+        codigo                    TEXT
+    );
+    INSERT INTO consumos_nueva (id, sesion_id, nombre, cantidad, precio_unitario_centavos, importe_centavos,
+        estado, pagado_en, pagado_por, referencia, referencia_norm, agregado_por, agregado_en,
+        actualizado_en, version, idempotencia, anulado_en, anulado_por, motivo_anulacion, codigo)
+        SELECT id, sesion_id, nombre, cantidad, precio_unitario_ves * 100, importe_ves * 100,
+        estado, pagado_en, pagado_por, referencia, NULL, agregado_por, agregado_en,
+        actualizado_en, version, idempotencia, anulado_en, anulado_por, motivo_anulacion, codigo
+        FROM consumos;
+    DROP TABLE consumos;
+    ALTER TABLE consumos_nueva RENAME TO consumos;
+    CREATE INDEX consumos_sesion ON consumos(sesion_id, agregado_en);
+    CREATE INDEX consumos_codigo ON consumos(sesion_id, codigo);
+    CREATE INDEX consumos_referencia_norm ON consumos(referencia_norm);
+
+    CREATE TABLE pagos_sesion_nueva (
+        id              TEXT PRIMARY KEY,
+        sesion_id       TEXT NOT NULL REFERENCES sesiones(id) ON DELETE CASCADE,
+        importe_centavos INTEGER NOT NULL CHECK (importe_centavos > 0),
+        referencia      TEXT,
+        referencia_norm TEXT,
+        registrado_por  TEXT NOT NULL,
+        registrado_en   TEXT NOT NULL,
+        idempotencia    TEXT UNIQUE,
+        tipo            TEXT NOT NULL DEFAULT 'cuenta' CHECK (tipo IN ('cuenta', 'productos'))
+    );
+    INSERT INTO pagos_sesion_nueva (id, sesion_id, importe_centavos, referencia, referencia_norm,
+        registrado_por, registrado_en, idempotencia, tipo)
+        SELECT id, sesion_id, importe_ves * 100, referencia, NULL, registrado_por, registrado_en,
+        idempotencia, tipo FROM pagos_sesion;
+    DROP TABLE pagos_sesion;
+    ALTER TABLE pagos_sesion_nueva RENAME TO pagos_sesion;
+    CREATE INDEX pagos_sesion_sesion ON pagos_sesion(sesion_id, registrado_en);
+    -- Un recibo normalizado de Saint solo puede registrar UN pago (cualquier caja/sesión).
+    CREATE UNIQUE INDEX pagos_sesion_recibo_unico ON pagos_sesion(referencia_norm)
+        WHERE referencia_norm IS NOT NULL;
+    "#,
 ];
 
 /// Abre (o crea) la base y aplica migraciones pendientes. WAL + FK +
@@ -250,14 +344,37 @@ fn configurar(conn: &Connection) -> Result<()> {
 
 fn migrar(conn: &Connection) -> Result<()> {
     let actual: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    for (i, sql) in MIGRACIONES.iter().enumerate() {
-        let version = (i + 1) as i64;
-        if version > actual {
-            let tx = conn.unchecked_transaction()?;
-            tx.execute_batch(sql)?;
-            tx.pragma_update(None, "user_version", version)?;
-            tx.commit()?;
+    let pendientes = MIGRACIONES.iter().enumerate().any(|(i, _)| (i as i64) + 1 > actual);
+    if !pendientes {
+        return Ok(());
+    }
+    // Algunas migraciones reconstruyen tablas con hijos ON DELETE CASCADE:
+    // con foreign_keys=OFF el DROP TABLE no borra las filas hijas (auditoría,
+    // escaneos). Al final se reactiva y se comprueba la integridad.
+    conn.pragma_update(None, "foreign_keys", "OFF")?;
+    let resultado = (|| -> Result<()> {
+        for (i, sql) in MIGRACIONES.iter().enumerate() {
+            let version = (i + 1) as i64;
+            if version > actual {
+                let tx = conn.unchecked_transaction()?;
+                tx.execute_batch(sql)?;
+                tx.pragma_update(None, "user_version", version)?;
+                tx.commit()?;
+            }
         }
+        Ok(())
+    })();
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    resultado?;
+    let violaciones: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_foreign_key_check",
+        [],
+        |r| r.get(0),
+    )?;
+    if violaciones > 0 {
+        return Err(Error::Base(format!(
+            "la migración dejó {violaciones} referencias foráneas inválidas"
+        )));
     }
     Ok(())
 }
@@ -667,25 +784,47 @@ fn sesion_abierta(conn: &Connection, pc_id: &str) -> Result<Option<SesionResumen
 /// Regla: si hay sesión abierta → EnUso/Interrumpida. Si no, Disponible solo
 /// si el último latido es reciente; si no, Desconectada.
 pub fn listar_pcs(conn: &Connection, ahora: DateTime<Utc>) -> Result<Vec<Pc>> {
-    let mut stmt = conn.prepare("SELECT id, nombre, ultimo_latido FROM pcs ORDER BY id")?;
-    let filas: Vec<(String, String, Option<String>)> = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+    let mut stmt = conn.prepare(
+        "SELECT id, nombre, ultimo_latido, usuario_interactivo, interfaz_lista FROM pcs ORDER BY id",
+    )?;
+    let filas: Vec<(String, String, Option<String>, Option<i64>, Option<i64>)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
         .collect::<std::result::Result<_, _>>()?;
     let mut out = Vec::with_capacity(filas.len());
-    for (id, nombre, latido) in filas {
+    for (id, nombre, latido, usuario_int, interfaz) in filas {
         let latido_ts = latido.as_deref().map(texto_a_ts);
         let sesion = sesion_abierta(conn, &id)?;
+        let reciente = latido_ts
+            .map(|t| (ahora - t).num_seconds() <= LATIDO_MAX_SEG)
+            .unwrap_or(false);
+        let servicio_conectado = reciente;
+        let usuario_interactivo = reciente && usuario_int == Some(1);
+        let interfaz_lista = reciente && interfaz == Some(1);
         let estado = match &sesion {
             Some(s) if s.interrumpida => EstadoPc::Interrumpida,
             Some(_) => EstadoPc::EnUso,
             None => {
-                let reciente = latido_ts
-                    .map(|t| (ahora - t).num_seconds() <= LATIDO_MAX_SEG)
-                    .unwrap_or(false);
-                if reciente { EstadoPc::Disponible } else { EstadoPc::Desconectada }
+                if !reciente {
+                    EstadoPc::Desconectada
+                } else if interfaz_lista && usuario_interactivo {
+                    EstadoPc::Disponible
+                } else {
+                    // El servicio late pero el puesto no está listo (sin
+                    // usuario interactivo o sin interfaz confirmada).
+                    EstadoPc::SinInterfaz
+                }
             }
         };
-        out.push(Pc { id, nombre, estado, ultimo_latido: latido_ts, sesion_activa: sesion });
+        out.push(Pc {
+            id,
+            nombre,
+            estado,
+            ultimo_latido: latido_ts,
+            sesion_activa: sesion,
+            servicio_conectado,
+            usuario_interactivo,
+            interfaz_lista,
+        });
     }
     Ok(out)
 }
@@ -723,6 +862,28 @@ pub fn iniciar_sesion(
         .optional()?;
     if existe.is_none() {
         return Err(Error::NoEncontrado(format!("PC {pc_id}")));
+    }
+
+    // 2b) Fase 11: la PC debe estar realmente LISTA (servicio con latido
+    // reciente + usuario interactivo + interfaz de puesto confirmada). No basta
+    // con que el servicio del agente esté conectado.
+    let (latido, usuario_int, interfaz): (Option<String>, Option<i64>, Option<i64>) = conn
+        .query_row(
+            "SELECT ultimo_latido, usuario_interactivo, interfaz_lista FROM pcs WHERE id = ?1",
+            params![pc_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?
+        .unwrap_or((None, None, None));
+    let reciente = latido
+        .as_deref()
+        .map(texto_a_ts)
+        .map(|t| (ahora - t).num_seconds() <= LATIDO_MAX_SEG)
+        .unwrap_or(false);
+    if !(reciente && usuario_int == Some(1) && interfaz == Some(1)) {
+        return Err(Error::Conflicto(format!(
+            "la PC {pc_id} no está lista: se requiere servicio conectado, usuario interactivo e interfaz de puesto confirmada"
+        )));
     }
 
     // 3) Una sola sesión abierta por PC (además del índice único parcial).
@@ -1068,6 +1229,8 @@ pub fn heartbeat_agente(
     _version: &str,
     ahora: DateTime<Utc>,
     ui_activa: Option<bool>,
+    usuario_interactivo: Option<bool>,
+    interfaz_lista: Option<bool>,
 ) -> Result<(Option<SesionResumen>, InstruccionAgente)> {
     let existe: Option<i64> = conn
         .query_row("SELECT 1 FROM pcs WHERE id = ?1", params![pc_id], |r| r.get(0))
@@ -1075,15 +1238,21 @@ pub fn heartbeat_agente(
     if existe.is_none() {
         return Err(Error::NoEncontrado(format!("PC {pc_id}")));
     }
+    let a_int = |v: Option<bool>| v.map(|b| if b { 1i64 } else { 0i64 });
     conn.execute(
-        "UPDATE pcs SET ultimo_latido = ?2 WHERE id = ?1",
-        params![pc_id, ts_a_texto(&ahora)],
+        "UPDATE pcs SET ultimo_latido = ?2, usuario_interactivo = ?3, interfaz_lista = ?4 WHERE id = ?1",
+        params![
+            pc_id,
+            ts_a_texto(&ahora),
+            a_int(usuario_interactivo),
+            a_int(interfaz_lista)
+        ],
     )?;
     // FASE 9: si el servicio reporta que NO hay interfaz de puesto activa en la
     // sesión interactiva (interfaz cerrada, cierre de sesión de Windows), la
     // sesión activa se marca interrumpida para que el panel la reconcilie sin
     // seguir facturando tiempo.
-    if ui_activa == Some(false) {
+    if ui_activa == Some(false) || interfaz_lista == Some(false) {
         conn.execute(
             "UPDATE sesiones SET estado = 'interrumpida', actualizado_en = ?2
              WHERE pc_id = ?1 AND estado = 'activa'",
@@ -1111,6 +1280,17 @@ fn nuevo_id() -> String {
     hex::encode(b)
 }
 
+/// Solo para pruebas: deja la PC "lista" (latido futuro + usuario interactivo
+/// + interfaz confirmada) para poder iniciar sesiones sin simular heartbeat.
+#[doc(hidden)]
+pub fn pc_lista_para_pruebas(conn: &Connection, pc: &str) {
+    conn.execute(
+        "UPDATE pcs SET ultimo_latido = '9999-12-31T23:59:59Z', usuario_interactivo = 1, interfaz_lista = 1 WHERE id = ?1",
+        params![pc],
+    )
+    .unwrap();
+}
+
 // ===========================================================================
 // Tests — persistencia, transacciones, idempotencia y sesión única por PC.
 // ===========================================================================
@@ -1122,6 +1302,8 @@ mod tests {
         let c = abrir_memoria().unwrap();
         asegurar_pc(&c, "PC-01", "PC-01").unwrap();
         asegurar_pc(&c, "PC-02", "PC-02").unwrap();
+        pc_lista_para_pruebas(&c, "PC-01");
+        pc_lista_para_pruebas(&c, "PC-02");
         c
     }
 
@@ -1129,7 +1311,7 @@ mod tests {
     fn migraciones_aplican_una_vez() {
         let c = abrir_memoria().unwrap();
         let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 3);
+        assert_eq!(v, 5);
         // Aplicar de nuevo no falla ni duplica.
         migrar(&c).unwrap();
         let n: i64 = c.query_row("SELECT COUNT(*) FROM tarifas", [], |r| r.get(0)).unwrap();
@@ -1219,11 +1401,12 @@ mod tests {
     fn estado_pc_segun_latido_y_sesion() {
         let c = conn();
         let ahora = Utc::now();
+        c.execute("UPDATE pcs SET ultimo_latido = NULL, usuario_interactivo = NULL, interfaz_lista = NULL", []).unwrap();
         // Sin latido → Desconectada.
         let pcs = listar_pcs(&c, ahora).unwrap();
         assert!(pcs.iter().all(|p| p.estado == EstadoPc::Desconectada));
         // Latido reciente → Disponible.
-        heartbeat_agente(&c, "PC-01", "0.1", ahora, None).unwrap();
+        heartbeat_agente(&c, "PC-01", "0.1", ahora, Some(true), Some(true), Some(true)).unwrap();
         let p1 = listar_pcs(&c, ahora).unwrap().into_iter().find(|p| p.id == "PC-01").unwrap();
         assert_eq!(p1.estado, EstadoPc::Disponible);
         // Con sesión → EnUso.
@@ -1241,7 +1424,7 @@ mod tests {
     fn barrido_marca_interrumpidas_sin_latido() {
         let c = conn();
         let ahora = Utc::now();
-        heartbeat_agente(&c, "PC-01", "0.1", ahora, None).unwrap();
+        heartbeat_agente(&c, "PC-01", "0.1", ahora, Some(true), Some(true), Some(true)).unwrap();
         iniciar_sesion(&c, "PC-01", "admin", "k1", ahora).unwrap();
         // PC deja de latir.
         let viejo = ahora - chrono::Duration::seconds(LATIDO_MAX_SEG + 10);
@@ -1275,11 +1458,11 @@ mod tests {
     fn heartbeat_devuelve_instruccion() {
         let c = conn();
         let ahora = Utc::now();
-        let (s, i) = heartbeat_agente(&c, "PC-01", "0.1", ahora, None).unwrap();
+        let (s, i) = heartbeat_agente(&c, "PC-01", "0.1", ahora, Some(true), Some(true), Some(true)).unwrap();
         assert!(s.is_none());
         assert_eq!(i, InstruccionAgente::Bloquear);
         iniciar_sesion(&c, "PC-01", "admin", "k1", ahora).unwrap();
-        let (s, i) = heartbeat_agente(&c, "PC-01", "0.1", ahora, None).unwrap();
+        let (s, i) = heartbeat_agente(&c, "PC-01", "0.1", ahora, Some(true), Some(true), Some(true)).unwrap();
         assert!(s.is_some());
         assert_eq!(i, InstruccionAgente::Desbloquear);
     }
@@ -1288,21 +1471,21 @@ mod tests {
     fn heartbeat_sin_ui_marca_interrumpida_y_no_sigue_facturando() {
         let c = conn();
         let ahora = Utc::now();
-        heartbeat_agente(&c, "PC-01", "0.1", ahora, Some(true)).unwrap();
+        heartbeat_agente(&c, "PC-01", "0.1", ahora, Some(true), Some(true), Some(true)).unwrap();
         iniciar_sesion(&c, "PC-01", "admin", "k1", ahora).unwrap();
         // Con interfaz activa la sesión sigue activa → Desbloquear.
-        let (s, i) = heartbeat_agente(&c, "PC-01", "0.1", ahora, Some(true)).unwrap();
+        let (s, i) = heartbeat_agente(&c, "PC-01", "0.1", ahora, Some(true), Some(true), Some(true)).unwrap();
         assert!(s.is_some());
         assert_eq!(i, InstruccionAgente::Desbloquear);
         // Sin interfaz (ventana cerrada / cierre de sesión) → interrumpida y bloqueo.
-        let (s, i) = heartbeat_agente(&c, "PC-01", "0.1", ahora, Some(false)).unwrap();
+        let (s, i) = heartbeat_agente(&c, "PC-01", "0.1", ahora, Some(false), Some(true), Some(false)).unwrap();
         let s = s.expect("sesión abierta");
         assert!(s.interrumpida);
         assert_eq!(i, InstruccionAgente::Bloquear);
         let p1 = listar_pcs(&c, ahora).unwrap().into_iter().find(|p| p.id == "PC-01").unwrap();
         assert_eq!(p1.estado, EstadoPc::Interrumpida);
         // Al volver la interfaz NO se desbloquea sola: sigue interrumpida hasta reconciliar.
-        let (s, i) = heartbeat_agente(&c, "PC-01", "0.1", ahora, Some(true)).unwrap();
+        let (s, i) = heartbeat_agente(&c, "PC-01", "0.1", ahora, Some(true), Some(true), Some(true)).unwrap();
         assert!(s.unwrap().interrumpida);
         assert_eq!(i, InstruccionAgente::Bloquear);
     }

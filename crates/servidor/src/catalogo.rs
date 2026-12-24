@@ -100,47 +100,95 @@ fn texto_celda(c: &calamine::Data) -> String {
     }
 }
 
-/// Precio: entero en Bs. Acepta "1.500", "1500", "Bs. 1500", "1500,00",
-/// "1,500" (miles) o "1500.5" (decimal). Nunca devuelve fracciones: el
-/// precio oficial es entero.
+/// Precio en **céntimos** (entero exacto, dos decimales). Acepta formatos
+/// habituales: "1500", "1.500", "Bs. 1.500", "120,50", "120.50",
+/// "1.234,56" y "1,234.56". Nunca usa float: el resultado es el entero de
+/// céntimos (Bs. 120,50 → 12050). Si hay más de dos decimales o el formato es
+/// ambiguo/inválido devuelve None (no se redondea dinero en silencio).
 fn parse_precio(s: &str) -> Option<u32> {
-    // Quitar símbolos, espacios y todo lo que no sea dígito o separador.
     let t: String = s
         .trim()
         .chars()
         .skip_while(|c| !c.is_ascii_digit())
         .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == ',')
         .collect();
-    if t.is_empty() {
+    if t.is_empty() || t.ends_with('.') || t.ends_with(',') {
         return None;
     }
-    let limpio: String = t.chars().collect();
-
-    // Caso "1.500" / "1.500.000": punto como separador de miles (grupos de 3).
-    if limpio.contains('.') && !limpio.contains(',') {
-        let partes: Vec<&str> = limpio.split('.').collect();
-        let es_miles = partes.len() >= 2
-            && partes[0].len() <= 3
-            && partes.iter().skip(1).all(|g| g.len() == 3 && g.chars().all(|c| c.is_ascii_digit()));
-        if es_miles {
-            let n = limpio.replace('.', "");
-            return n.parse::<u32>().ok().filter(|v| *v > 0);
+    let last_dot = t.rfind('.');
+    let last_com = t.rfind(',');
+    let (int_txt, dec_txt): (String, Option<String>) = match (last_dot, last_com) {
+        (None, None) => (t.clone(), None),
+        (Some(pos), None) => {
+            // Solo puntos: ¿miles, decimal o inválido?
+            let partes: Vec<&str> = t.split('.').collect();
+            let es_miles = partes.len() >= 2
+                && partes.iter().skip(1).all(|g| g.len() == 3)
+                && partes[0].len() <= 3
+                && !partes[0].is_empty();
+            if es_miles {
+                (t.replace('.', ""), None)
+            } else if partes.len() == 2 && !partes[0].is_empty() {
+                (partes[0].to_string(), Some(partes[1].to_string()))
+            } else {
+                return None;
+            }
         }
-        // "1500.5" / "1500.00": decimal → parte entera.
-        let ent = partes[0];
-        if ent.is_empty() {
-            return None;
+        (None, Some(pos)) => {
+            let partes: Vec<&str> = t.split(',').collect();
+            let es_miles = partes.len() >= 2
+                && partes.iter().skip(1).all(|g| g.len() == 3)
+                && partes[0].len() <= 3
+                && !partes[0].is_empty();
+            if es_miles {
+                (t.replace(',', ""), None)
+            } else if partes.len() == 2 && !partes[0].is_empty() {
+                (partes[0].to_string(), Some(partes[1].to_string()))
+            } else {
+                return None;
+            }
         }
-        return ent.parse::<u32>().ok().filter(|v| *v > 0);
-    }
-    // Caso "1,500" (miles) o "1500,00" (decimal con coma): la parte entera es
-    // siempre lo de la izquierda de la primera coma.
-    let ent = limpio.split(',').next().unwrap_or("");
-    let ent = ent.replace('.', "");
-    if ent.is_empty() {
+        (Some(pd), Some(pc)) => {
+            // Ambos separadores: el último es el decimal; el otro, miles.
+            let (dec_sep, mil_sep) = if pd > pc { ('.', ',') } else { (',', '.') };
+            let mut it = t.splitn(2, dec_sep);
+            let ent = it.next().unwrap_or("");
+            let dec = it.next().unwrap_or("");
+            let ent_sin = ent.replace(mil_sep, "");
+            // Validar agrupación de miles: 1-3 dígitos y luego grupos de 3.
+            let grupos: Vec<&str> = ent.split(mil_sep).collect();
+            if grupos.is_empty()
+                || grupos[0].is_empty()
+                || grupos[0].len() > 3
+                || grupos.iter().skip(1).any(|g| g.len() != 3)
+            {
+                return None;
+            }
+            (ent_sin, Some(dec.to_string()))
+        }
+    };
+    if int_txt.is_empty() || !int_txt.chars().all(|c| c.is_ascii_digit()) {
         return None;
     }
-    ent.parse::<u32>().ok().filter(|v| *v > 0).filter(|v| *v <= 10_000_000)
+    let dec = match dec_txt {
+        None => 0u32,
+        Some(d) => {
+            if d.is_empty() || d.len() > 2 || !d.chars().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            if d.len() == 1 {
+                d.parse::<u32>().ok()? * 10
+            } else {
+                d.parse::<u32>().ok()?
+            }
+        }
+    };
+    let entero = int_txt.parse::<u64>().ok()?;
+    let centavos = entero.checked_mul(100)?.checked_add(dec as u64)?;
+    if centavos == 0 || centavos > 1_000_000_000 {
+        return None;
+    }
+    Some(centavos as u32)
 }
 
 /// Código de producto tal cual (preserva ceros iniciales; como texto).
@@ -152,7 +200,7 @@ fn limpiar_codigo(s: &str) -> String {
 pub struct ProductoLeido {
     pub codigo: String,
     pub descripcion: String,
-    pub precio_ves: u32,
+    pub precio_centavos: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -272,12 +320,12 @@ pub fn leer_xlsx(bytes: &[u8], mapeo: Option<CatalogoColumnas>) -> std::result::
             continue;
         }
         let precio = match parse_precio(&precio_txt) {
-            Some(p) if p <= 10_000_000 => p,
+            Some(p) if p <= 1_000_000_000 => p,
             Some(_) => {
                 errores.push(ErrorCatalogo {
                     fila: num_fila,
                     codigo: codigo.clone(),
-                    motivo: "precio fuera de rango (máx. 10.000.000)".into(),
+                    motivo: "precio fuera de rango (máx. Bs. 10.000.000)".into(),
                 });
                 num_fila += 1;
                 continue;
@@ -296,7 +344,7 @@ pub fn leer_xlsx(bytes: &[u8], mapeo: Option<CatalogoColumnas>) -> std::result::
         productos.push(ProductoLeido {
             codigo,
             descripcion,
-            precio_ves: precio,
+            precio_centavos: precio,
         });
         num_fila += 1;
     }
@@ -548,11 +596,11 @@ pub fn importar_archivo(
     tx.execute("DELETE FROM catalogo", [])?;
     {
         let mut stmt = tx.prepare(
-            "INSERT INTO catalogo (codigo, descripcion, precio_ves, actualizado_en)
+            "INSERT INTO catalogo (codigo, descripcion, precio_centavos, actualizado_en)
              VALUES (?1, ?2, ?3, ?4)",
         )?;
         for p in &lectura.productos {
-            stmt.execute(params![p.codigo, p.descripcion, p.precio_ves as i64, t_str])?;
+            stmt.execute(params![p.codigo, p.descripcion, p.precio_centavos as i64, t_str])?;
         }
     }
     tx.execute(
@@ -693,13 +741,13 @@ pub fn buscar_producto(conn: &Connection, codigo: &str) -> Result<Option<Catalog
     }
     let p = conn
         .query_row(
-            "SELECT codigo, descripcion, precio_ves FROM catalogo WHERE codigo = ?1",
+            "SELECT codigo, descripcion, precio_centavos FROM catalogo WHERE codigo = ?1",
             params![codigo],
             |r| {
                 Ok(CatalogoProducto {
                     codigo: r.get(0)?,
                     descripcion: r.get(1)?,
-                    precio_ves: r.get::<_, i64>(2)?.max(0) as u32,
+                    precio_centavos: r.get::<_, i64>(2)?.max(0) as u32,
                 })
             },
         )
@@ -716,7 +764,7 @@ pub fn buscar_productos(conn: &Connection, consulta: &str, limite: usize) -> Res
     let limite = limite.clamp(1, 50) as i64;
     let patron = format!("%{}%", q.replace('%', "\\%").replace('_', "\\_"));
     let mut stmt = conn.prepare(
-        "SELECT codigo, descripcion, precio_ves FROM catalogo
+        "SELECT codigo, descripcion, precio_centavos FROM catalogo
          WHERE codigo LIKE ?1 ESCAPE '\\' OR descripcion LIKE ?1 ESCAPE '\\'
          ORDER BY (codigo = ?2) DESC, descripcion LIMIT ?3",
     )?;
@@ -725,7 +773,7 @@ pub fn buscar_productos(conn: &Connection, consulta: &str, limite: usize) -> Res
             Ok(CatalogoProducto {
                 codigo: r.get(0)?,
                 descripcion: r.get(1)?,
-                precio_ves: r.get::<_, i64>(2)?.max(0) as u32,
+                precio_centavos: r.get::<_, i64>(2)?.max(0) as u32,
             })
         })?
         .collect::<InstanceResult<Vec<_>>>()?;
@@ -740,7 +788,7 @@ pub fn buscar_productos(conn: &Connection, consulta: &str, limite: usize) -> Res
         return Ok(vec![]);
     }
     let mut stmt2 = conn.prepare(
-        "SELECT codigo, descripcion, precio_ves FROM catalogo ORDER BY descripcion LIMIT 20000",
+        "SELECT codigo, descripcion, precio_centavos FROM catalogo ORDER BY descripcion LIMIT 20000",
     )?;
     let mut out = Vec::new();
     let mut rows = stmt2.query([])?;
@@ -751,7 +799,7 @@ pub fn buscar_productos(conn: &Connection, consulta: &str, limite: usize) -> Res
             out.push(CatalogoProducto {
                 codigo,
                 descripcion,
-                precio_ves: r.get::<_, i64>(2)?.max(0) as u32,
+                precio_centavos: r.get::<_, i64>(2)?.max(0) as u32,
             });
             if out.len() >= limite as usize {
                 break;
@@ -848,9 +896,9 @@ pub fn escanear_y_agregar(
     let candidata: Option<(String, i64)> = conn
         .query_row(
             "SELECT id, cantidad FROM consumos
-             WHERE sesion_id = ?1 AND codigo = ?2 AND estado = 'pendiente' AND precio_unitario_ves = ?3
+             WHERE sesion_id = ?1 AND codigo = ?2 AND estado = 'pendiente' AND precio_unitario_centavos = ?3
              ORDER BY agregado_en DESC, id DESC LIMIT 1",
-            params![sesion_id, producto.codigo, producto.precio_ves as i64],
+            params![sesion_id, producto.codigo, producto.precio_centavos as i64],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
@@ -867,11 +915,11 @@ pub fn escanear_y_agregar(
     if let Some((cid, cantidad)) = candidata {
         let nueva_cant = cantidad.max(0) as u32 + 1;
         let importe = nueva_cant
-            .checked_mul(producto.precio_ves)
+            .checked_mul(producto.precio_centavos)
             .filter(|v| *v <= crate::consumos::IMPORTE_MAX)
             .ok_or_else(|| Error::Invalido("la cantidad supera el máximo".into()))?;
         tx.execute(
-            "UPDATE consumos SET cantidad = ?2, importe_ves = ?3, actualizado_en = ?4, version = version + 1
+            "UPDATE consumos SET cantidad = ?2, importe_centavos = ?3, actualizado_en = ?4, version = version + 1
              WHERE id = ?1 AND estado = 'pendiente'",
             params![cid, nueva_cant as i64, importe as i64, t_str],
         )?;
@@ -895,16 +943,16 @@ pub fn escanear_y_agregar(
         incrementado = true;
     } else {
         let id = nuevo_id_con();
-        let importe = producto.precio_ves;
+        let importe = producto.precio_centavos;
         tx.execute(
-            "INSERT INTO consumos (id, sesion_id, nombre, cantidad, precio_unitario_ves, importe_ves,
+            "INSERT INTO consumos (id, sesion_id, nombre, cantidad, precio_unitario_centavos, importe_centavos,
                  estado, agregado_por, agregado_en, actualizado_en, idempotencia, codigo)
              VALUES (?1, ?2, ?3, 1, ?4, ?4, 'pendiente', ?5, ?6, ?6, ?7, ?8)",
             params![
                 id,
                 sesion_id,
                 producto.descripcion,
-                producto.precio_ves as i64,
+                producto.precio_centavos as i64,
                 operador,
                 t_str,
                 idempotency_key,
@@ -920,9 +968,9 @@ pub fn escanear_y_agregar(
                 t_str,
                 operador,
                 format!(
-                    "{{\"nombre\":\"{}\",\"cantidad\":1,\"precio_unitario_ves\":{},\"codigo\":\"{}\"}}",
+                    "{{\"nombre\":\"{}\",\"cantidad\":1,\"precio_unitario_centavos\":{},\"codigo\":\"{}\"}}",
                     producto.descripcion.replace('"', "'"),
-                    producto.precio_ves,
+                    producto.precio_centavos,
                     producto.codigo.replace('"', "'")
                 ),
                 format!("escaneo código {}", producto.codigo)
@@ -1049,17 +1097,24 @@ mod tests {
         let l = leer_xlsx(&b, None).unwrap();
         let cods: Vec<_> = l.productos.iter().map(|p| p.codigo.as_str()).collect();
         assert_eq!(cods, vec!["000101", "000102", "000105"]);
-        assert_eq!(l.productos[0].precio_ves, 50);
-        assert_eq!(l.productos[2].precio_ves, 1500);
+        assert_eq!(l.productos[0].precio_centavos, 5000);
+        assert_eq!(l.productos[2].precio_centavos, 150000);
         assert_eq!(l.errores.len(), 4);
         assert!(l.errores.iter().any(|e| e.motivo.contains("duplicado")));
     }
 
     #[test]
     fn acepta_precios_con_simbolo_y_coma_decimal() {
-        assert_eq!(parse_precio("Bs. 1.500"), Some(1500));
-        assert_eq!(parse_precio("1500,00"), Some(1500));
-        assert_eq!(parse_precio("1500.5"), Some(1500));
+        assert_eq!(parse_precio("Bs. 1.500"), Some(150000));
+        assert_eq!(parse_precio("120,50"), Some(12050));
+        assert_eq!(parse_precio("120.50"), Some(12050));
+        assert_eq!(parse_precio("Bs. 1.234,56"), Some(123456));
+        assert_eq!(parse_precio("1,234.56"), Some(123456));
+        assert_eq!(parse_precio("120,505"), Some(12050500)); // 120.505 Bs. (miles)
+        assert_eq!(parse_precio("120,5055"), None);
+        assert_eq!(parse_precio("1.23.4"), None);
+        assert_eq!(parse_precio("1500,00"), Some(150000));
+        assert_eq!(parse_precio("1500.5"), Some(150050));
         assert_eq!(parse_precio("0"), None);
         assert_eq!(parse_precio("abc"), None);
         assert_eq!(parse_precio(""), None);
@@ -1079,7 +1134,7 @@ mod tests {
         let l = leer_xlsx(&bytes, None).unwrap();
         assert_eq!(l.productos.len(), 3);
         assert_eq!(l.productos[0].codigo, "000101");
-        assert_eq!(l.productos[0].precio_ves, 50);
+        assert_eq!(l.productos[0].precio_centavos, 5000);
         assert!(l.errores.is_empty());
     }
 }
@@ -1110,6 +1165,7 @@ mod tests_escaneo {
     fn prep() -> (Connection, String) {
         let c = abrir_memoria().unwrap();
         asegurar_pc(&c, "PC-01", "PC-01").unwrap();
+        crate::db::pc_lista_para_pruebas(&c, "PC-01");
         let r = crate::db::iniciar_sesion(&c, "PC-01", "admin", "ini-1", Utc::now()).unwrap();
         (c, r.sesion.id)
     }
@@ -1134,14 +1190,14 @@ mod tests_escaneo {
         let e1 = escanear_y_agregar(&c, &sid, "000101", "caja1", "scan-1").unwrap();
         assert!(e1.encontrado && !e1.incrementado && !e1.repetida);
         assert_eq!(e1.producto.as_ref().unwrap().codigo, "000101");
-        assert_eq!(e1.cuenta.subtotal_productos_ves, 50);
+        assert_eq!(e1.cuenta.subtotal_productos_centavos, 5000);
         // segundo escaneo (misma clave?) no: clave nueva → incrementa la misma línea
         let e2 = escanear_y_agregar(&c, &sid, "000101", "caja1", "scan-2").unwrap();
         assert!(e2.incrementado);
         assert_eq!(e2.cuenta.consumos.len(), 1);
         assert_eq!(e2.cuenta.consumos[0].cantidad, 2);
-        assert_eq!(e2.cuenta.consumos[0].importe_ves, 100);
-        assert_eq!(e2.cuenta.subtotal_productos_ves, 100);
+        assert_eq!(e2.cuenta.consumos[0].importe_centavos, 10000);
+        assert_eq!(e2.cuenta.subtotal_productos_centavos, 10000);
         // reintento de red con la MISMA clave → no duplica
         let e3 = escanear_y_agregar(&c, &sid, "000101", "caja1", "scan-2").unwrap();
         assert!(e3.repetida);
@@ -1150,7 +1206,7 @@ mod tests_escaneo {
         let e4 = escanear_y_agregar(&c, &sid, "000102", "caja2", "scan-3").unwrap();
         assert!(e4.encontrado);
         assert_eq!(e4.cuenta.consumos.len(), 2);
-        assert_eq!(e4.cuenta.subtotal_productos_ves, 130);
+        assert_eq!(e4.cuenta.subtotal_productos_centavos, 13000);
     }
 
     #[test]
@@ -1163,7 +1219,7 @@ mod tests_escaneo {
         assert!(e.producto.is_none());
         assert_eq!(e.aviso.as_deref(), Some("Producto no encontrado"));
         let despues = cuenta(&c, &sid).unwrap();
-        assert_eq!(antes.total_ves, despues.total_ves);
+        assert_eq!(antes.total_centavos, despues.total_centavos);
         assert_eq!(despues.consumos.len(), 0);
         // búsqueda manual por descripción
         let b = buscar_productos(&c, "agua", 10).unwrap();
@@ -1178,16 +1234,17 @@ mod tests_escaneo {
         escanear_y_agregar(&c, &sid0, "000101", "caja1", "s1").unwrap();
         // nueva sesión (misma PC tras cerrar la anterior)
         crate::db::finalizar_sesion(&c, &sid0, "admin", "f0", 0).unwrap();
+        crate::db::pc_lista_para_pruebas(&c, "PC-01");
         let sid = crate::db::iniciar_sesion(&c, "PC-01", "admin", "ini-2", Utc::now()).unwrap().sesion.id;
         // precio nuevo en el catálogo
         importar(&c, &libro2(&[("000101", "Agua", "70")]));
         let e = escanear_y_agregar(&c, &sid, "000101", "caja1", "s2").unwrap();
-        assert_eq!(e.producto.as_ref().unwrap().precio_ves, 70);
-        assert_eq!(e.cuenta.subtotal_productos_ves, 70);
+        assert_eq!(e.producto.as_ref().unwrap().precio_centavos, 7000);
+        assert_eq!(e.cuenta.subtotal_productos_centavos, 7000);
         // el consumo anterior conserva su precio: la sesión vieja sigue en 50
         let vieja = cuenta(&c, &sid0).unwrap();
-        assert_eq!(vieja.consumos[0].precio_unitario_ves, 50);
-        assert_eq!(vieja.subtotal_productos_ves, 50);
+        assert_eq!(vieja.consumos[0].precio_unitario_centavos, 5000);
+        assert_eq!(vieja.subtotal_productos_centavos, 5000);
         // precio cambia DENTRO de la misma sesión: misma línea pendiente no se
         // mezcla → nueva línea separada
         importar(&c, &libro2(&[("000101", "Agua", "90")]));
@@ -1195,9 +1252,9 @@ mod tests_escaneo {
         assert!(!e2.incrementado);
         let ct = cuenta(&c, &sid).unwrap();
         assert_eq!(ct.consumos.len(), 2);
-        let precios: Vec<u32> = ct.consumos.iter().map(|x| x.precio_unitario_ves).collect();
-        assert_eq!(precios, vec![70, 90]);
-        assert_eq!(ct.subtotal_productos_ves, 160);
+        let precios: Vec<u32> = ct.consumos.iter().map(|x| x.precio_unitario_centavos).collect();
+        assert_eq!(precios, vec![7000, 9000]);
+        assert_eq!(ct.subtotal_productos_centavos, 16000);
     }
 
     #[test]
@@ -1215,7 +1272,7 @@ mod tests_escaneo {
         assert_eq!(e2.cuenta.consumos[0].cantidad, 1);
         assert_eq!(e2.cuenta.consumos[1].estado, EstadoConsumo::Pendiente);
         // corregir una pagada se rechaza; hay que revertir primero
-        assert!(corregir_consumo(&c, &cid, 2, 50, "caja1", None).is_err());
+        assert!(corregir_consumo(&c, &cid, 2, 5000, "caja1", None).is_err());
         // anular la pendiente no borra
         let e3 = anular_consumo(&c, &e2.cuenta.consumos[1].id, "prueba", "caja2").unwrap();
         assert_eq!(e3.cuenta.consumos.len(), 2);
@@ -1234,7 +1291,7 @@ mod tests_escaneo {
         assert!(matches!(r3.resultado, ResultadoImport::Rechazado { .. }));
         // el catálogo anterior sigue intacto
         let p = buscar_producto(&c, "000101").unwrap().unwrap();
-        assert_eq!(p.precio_ves, 50);
+        assert_eq!(p.precio_centavos, 5000);
         let e = escanear_y_agregar(&c, &sid, "000101", "caja1", "s1").unwrap();
         assert!(e.encontrado);
     }
@@ -1272,6 +1329,7 @@ mod tests_escaneo {
             configurar_catalogo(&c, Some(cat.to_str().unwrap()), None, "admin").unwrap();
             let r = actualizar_catalogo(&c, Some(&cat), None, "admin", false);
             assert!(matches!(r.resultado, ResultadoImport::Importado { productos: 1, .. }));
+        crate::db::pc_lista_para_pruebas(&c, "PC-01");
             let sid = crate::db::iniciar_sesion(&c, "PC-01", "admin", "i1", Utc::now()).unwrap().sesion.id;
             escanear_y_agregar(&c, &sid, "000101", "admin", "k1").unwrap();
             escanear_y_agregar(&c, &sid, "000101", "admin", "k2").unwrap();
@@ -1282,10 +1340,10 @@ mod tests_escaneo {
         let ct = cuenta(&c2, &sid).unwrap();
         assert_eq!(ct.consumos.len(), 1);
         assert_eq!(ct.consumos[0].cantidad, 2);
-        assert_eq!(ct.consumos[0].importe_ves, 100);
-        assert_eq!(ct.subtotal_productos_ves, 100);
+        assert_eq!(ct.consumos[0].importe_centavos, 10000);
+        assert_eq!(ct.subtotal_productos_centavos, 10000);
         // catálogo persistió
-        assert_eq!(buscar_producto(&c2, "000101").unwrap().unwrap().precio_ves, 50);
+        assert_eq!(buscar_producto(&c2, "000101").unwrap().unwrap().precio_centavos, 5000);
         assert_eq!(estado_catalogo(&c2).unwrap().productos, 1);
         // y el archivo sin cambios no reimporta solo
         assert!(reimportar_si_cambio(&c2).is_none());
@@ -1310,14 +1368,14 @@ mod tests_escaneo {
         assert_eq!(l.mapeo.descripcion, 0);
         assert_eq!(l.mapeo.precio, 1);
         assert_eq!(l.productos[0].codigo, "004200");
-        assert_eq!(l.productos[0].precio_ves, 120);
+        assert_eq!(l.productos[0].precio_centavos, 12000);
     }
 
     #[test]
     fn agrega_manual_sigue_funcionando_con_codigo_none() {
         let (c, sid) = prep();
         importar(&c, &libro2(&[("000101", "Agua", "50")]));
-        let r = agregar_consumo(&c, &sid, "Manual", 1, 100, "admin", "man-1").unwrap();
+        let r = agregar_consumo(&c, &sid, "Manual", 1, 10000, "admin", "man-1").unwrap();
         assert_eq!(r.cuenta.consumos[0].codigo, None);
         let e = escanear_y_agregar(&c, &sid, "000101", "admin", "sc-1").unwrap();
         assert_eq!(e.cuenta.consumos.len(), 2);
