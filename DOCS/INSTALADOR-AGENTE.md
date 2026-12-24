@@ -25,21 +25,31 @@ internet, solo con la red local.
    corrección manual y hay que marcar *«Confirmo que esta huella coincide con la
    que muestra el panel.»* Sin huella válida (64 hex) y confirmación no se
    avanza. La huella se fija en el agente (protección contra suplantación).
-4. **Estación y autorización** — nombre de estación (PC-01..PC-04), usuario y
-   contraseña de administrador del panel (solo se usan en ese momento; **no se
-   guardan**), y usuario estándar de Windows de la interfaz de puesto (por
-   defecto `Cyber`; debe existir en la PC).
-5. **Prueba de conexión** — verifica con huella fijada: TLS, login de
-   administrador, API `/estado`, y que el usuario del puesto exista. Muestra
-   «PRUEBA CORRECTA …» o el motivo concreto (huella que no coincide, puerto
-   incorrecto, credenciales rechazadas, sin respuesta, etc.). *Probar de nuevo*
-   y *Atrás* para corregir. No se instala nada hasta que la prueba pasa.
-6. **Instalar** — enrola la estación (POST `/api/v1/agente/enrolar`), escribe
-   `agente.json` y llama a `agente-servicio.ps1 -Accion instalar`: copia
-   binarios, crea el servicio `NicePanelAgent` (auto, sesión 0, cuenta virtual
-   `NT SERVICE\NicePanelAgent`), aplica ACL a `C:\ProgramData\NicePanel\agente`,
-   registra la tarea `NicePanel-Agente-UI` (AtLogOn, usuario estándar) y arranca
-   servicio e interfaz. Muestra el detalle en la página de progreso.
+4. **Estación y código de enrolamiento** (fase 11) — nombre de estación
+   (PC-01..PC-04), **código de enrolamiento de un solo uso** (se genera en el
+   panel: Configuración → Estaciones → Generar código de instalación; formato
+   `XXXX-XXXX`, vence a los 15 min, asociado a esa PC y revocable) y usuario
+   estándar de Windows de la interfaz de puesto (por defecto `Cyber`; debe
+   existir en la PC). **Ya no se piden usuario ni contraseña de administrador.**
+5. **Prueba de conexión** — verifica con huella fijada: TLS, código de
+   enrolamiento **sin consumirlo** (POST `/api/v1/agente/verificar-codigo`) y
+   que el usuario del puesto exista. Muestra «PRUEBA CORRECTA …» o el motivo
+   concreto (huella que no coincide, código inválido/vencido/revocado, puerto
+   incorrecto, sin respuesta, etc.). *Probar de nuevo* y *Atrás* para corregir.
+   No se instala nada hasta que la prueba pasa. El código se pasa al helper en
+   un archivo temporal que se borra al leerlo; nunca va en los argumentos ni
+   en los logs.
+6. **Instalar** — enrola la estación (POST `/api/v1/agente/enrolar` con el
+   código; el servidor emite un token **pendiente** que no invalida el anterior
+   hasta el primer heartbeat correcto), escribe `agente.json` y llama a
+   `agente-servicio.ps1 -Accion instalar`: copia binarios, crea el servicio
+   `NicePanelAgent` (auto, sesión 0, cuenta virtual `NT SERVICE\NicePanelAgent`),
+   aplica y **verifica** ACL estrictas a `C:\ProgramData\NicePanel\agente`
+   (SYSTEM/Administradores total, `NT SERVICE\NicePanelAgent` modificar; si la
+   ACL no se puede aplicar/verificar se cancela la instalación y se restaura la
+   configuración previa), registra la tarea `NicePanel-Agente-UI` (AtLogOn,
+   usuario estándar) y arranca servicio e interfaz. Muestra el detalle en la
+   página de progreso.
 7. **Fin** («Instalación completada») con notas de diagnóstico (por ejemplo, si
    el puesto dice «Estamos restableciendo la conexión…» es que no alcanza el
    servidor).
@@ -52,7 +62,7 @@ Ctrl+Alt+Supr, UAC, antivirus ni recuperación de Windows.
 
 ```
 NicePanel-Agent-Setup.exe /S /SERVIDOR=192.168.1.10 /PUERTO=8787 ^
-  /HUELLA=<64 hex> /PCID=PC-02 /ADMIN=admin /CLAVE=<clave-admin> ^
+  /HUELLA=<64 hex> /PCID=PC-02 /CODIGO_ARCHIVO=C:\ruta\codigo.txt ^
   /USUARIO=Cyber [/ACCION=instalar|reparar|actualizar|desinstalar] ^
   [/BORRARDATOS=1]
 ```
@@ -65,6 +75,9 @@ NicePanel-Agent-Setup.exe /S /SERVIDOR=192.168.1.10 /PUERTO=8787 ^
   `C:\ProgramData\NicePanel\agente` salvo `/BORRARDATOS=1` (entonces borra la
   carpeta completa, sin recrear logs).
 - Código de salida 0 = éxito; distinto de 0 = fallo.
+- `/CODIGO_ARCHIVO=<ruta>` es obligatorio para instalar/enrolar: el código de
+  enrolamiento (de un solo uso) se lee de ese archivo y se elimina al usarlo.
+  Ya no existen `/ADMIN=` ni `/CLAVE=`.
 
 Desinstalación interactiva: Configuración → Aplicaciones → *Nice Panel Control ·
 Agente de puesto*, o `"C:\Program Files\NicePanel\Agente\Uninstall.exe"`.
@@ -75,15 +88,17 @@ Pregunta si se desinstala y pide confirmación aparte para borrar los datos.
 | Elemento | Ruta |
 |---|---|
 | Binarios + `Uninstall.exe` | `C:\Program Files\NicePanel\Agente\` |
-| Configuración (`agente.json`, token) y logs | `C:\ProgramData\NicePanel\agente\` (ACL: SYSTEM/Administradores total, `NT SERVICE\NicePanelAgent` modificar, usuarios solo lectura) |
+| Configuración (`agente.json`, `agente.json.bak`, token) y logs | `C:\ProgramData\NicePanel\agente\` (ACL verificada: SOLO SYSTEM/Administradores total, `NT SERVICE\NicePanelAgent` modificar; sin herencia ni otros usuarios) |
 | Servicio | `NicePanelAgent` (auto, sesión 0, failure actions restart 5/15/30 s) |
 | Interfaz de puesto | tarea `NicePanel-Agente-UI` (AtLogOn del usuario estándar, `nice-panel-puesto.exe`) |
 | Registro | `HKLM\Software\NicePanel\Agente` (PcId, ServidorHost, ServidorPuerto, HuellaCert, UsuarioPuesto, Version) y `HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall\NicePanelAgent` |
 | Log de instalación | `C:\ProgramData\NicePanel\agente\logs\instalacion.log` |
 
-No se embebe ninguna contraseña ni token en el instalador: el token se genera
-en el enrolamiento autorizado que hace el asistente y las credenciales del
-administrador solo viajan en memoria/argumentos del momento.
+No se embebe ninguna contraseña ni token en el instalador: el enrolamiento usa
+un código de un solo uso, con caducidad, asociado a la estación y revocable
+(generado por un administrador en el panel). El código viaja al helper por un
+archivo temporal que se borra al leerlo; ni el código ni el token se escriben
+en logs ni en argumentos de proceso.
 
 ## Compilación
 
