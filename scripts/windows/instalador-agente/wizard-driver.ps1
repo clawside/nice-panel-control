@@ -1,6 +1,10 @@
 ﻿# wizard-driver.ps1 — conductor automático del asistente NSIS (solo pruebas).
 # Se ejecuta en la sesión interactiva (tarea elevada) para pulsar los botones,
 # rellenar los campos y capturar cada página. Al final escribe FIN en el log.
+# Fase 11: la página de estación pide PC, CÓDIGO de enrolamiento y usuario del
+# puesto (ya no pide usuario/clave admin). El código se pasa en -Codigo o en la
+# variable de entorno NP_CODIGO (nunca en este archivo).
+param([string]$Codigo = $env:NP_CODIGO)
 $ErrorActionPreference = "Stop"
 $Instalador = "C:\NicePanelAgente\NicePanel-Agent-Setup.exe"
 $Shots = "C:\NicePanelAgente\shots"
@@ -157,11 +161,11 @@ try {
   Start-Sleep -Milliseconds 400
   Refrescar; Shot "wiz-04-estacion"
   L ("edits estacion=" + $edits.Count)
-  if ($edits.Count -lt 4) { throw "Faltan campos en la página de estación" }
+  if ($edits.Count -lt 3) { throw "Faltan campos en la página de estación" }
+  if ([string]::IsNullOrWhiteSpace($Codigo)) { throw "Falta -Codigo / NP_CODIGO para el asistente" }
   [W]::SetTexto($edits[0], "PC-02")
-  [W]::SetTexto($edits[1], "admin")
-  [W]::SetTexto($edits[2], "ClavePanel2026!")
-  [W]::SetTexto($edits[3], "Cyber")
+  [W]::SetTexto($edits[1], $Codigo)
+  [W]::SetTexto($edits[2], "Cyber")
   $b = EsperarBoton "*Siguiente*" 6000
   if (-not $b) { throw "Sin Siguiente en estación" }
   [W]::Click($b)
