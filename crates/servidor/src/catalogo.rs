@@ -31,6 +31,31 @@ pub const MAX_FILAS: usize = 50_000;
 pub const MAX_ERRORES: usize = 200;
 /// Tamaño máximo del archivo (20 MB).
 pub const MAX_BYTES: u64 = 20 * 1024 * 1024;
+/// Columnas máximas de la hoja (complejidad acotada).
+pub const MAX_COLUMNAS: usize = 64;
+
+/// Valida formato/ruta antes de leer: solo `.xlsx` (no .xls, .xlsm, .csv…).
+fn validar_formato_ruta(ruta: &Path, tamano: u64) -> Option<String> {
+    let ext = ruta
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext != "xlsx" {
+        return Some(format!(
+            "formato no autorizado «{}»: solo se admite un libro Excel .xlsx (no .xls, .xlsm, .csv ni otros)",
+            if ext.is_empty() { "(sin extensión)" } else { ruta.extension().and_then(|e| e.to_str()).unwrap_or("") }
+        ));
+    }
+    if tamano > MAX_BYTES {
+        return Some(format!(
+            "el archivo pesa {} MB (máx. {} MB)",
+            tamano / 1024 / 1024,
+            MAX_BYTES / 1024 / 1024
+        ));
+    }
+    None
+}
 
 fn ahora() -> DateTime<Utc> {
     Utc::now()
@@ -215,6 +240,9 @@ pub struct LecturaXlsx {
 /// Lee un XLSX desde bytes y valida sus filas.
 pub fn leer_xlsx(bytes: &[u8], mapeo: Option<CatalogoColumnas>) -> std::result::Result<LecturaXlsx, String> {
     use calamine::{open_workbook_auto_from_rs, Data, Reader};
+    if bytes.len() < 4 || &bytes[..2] != b"PK" {
+        return Err("el archivo no es un libro .xlsx válido (formato no autorizado o dañado)".into());
+    }
     let cursor = std::io::Cursor::new(bytes.to_vec());
     let mut wb = open_workbook_auto_from_rs(cursor)
         .map_err(|e| format!("no se pudo abrir el archivo XLSX: {e}"))?;
@@ -234,6 +262,18 @@ pub fn leer_xlsx(bytes: &[u8], mapeo: Option<CatalogoColumnas>) -> std::result::
     let rango = wb
         .worksheet_range(&hoja)
         .map_err(|e| format!("no se pudo leer la hoja «{hoja}»: {e}"))?;
+    if rango.width() > MAX_COLUMNAS {
+        return Err(format!(
+            "la hoja tiene {} columnas (máx. {MAX_COLUMNAS}); divida o simplifique el Excel",
+            rango.width()
+        ));
+    }
+    if rango.height() > MAX_FILAS + 1 {
+        return Err(format!(
+            "la hoja tiene {} filas (máx. {MAX_FILAS} productos)",
+            rango.height().saturating_sub(1)
+        ));
+    }
 
     let mut filas = rango.rows();
     let primera = match filas.next() {
@@ -536,9 +576,9 @@ pub fn importar_archivo(
             })
         }
     };
-    if meta.len() > MAX_BYTES {
+    if let Some(motivo) = validar_formato_ruta(ruta, meta.len()) {
         return Ok(ResultadoImport::Rechazado {
-            motivo: format!("el archivo pesa {} MB (máx. {} MB)", meta.len() / 1024 / 1024, MAX_BYTES / 1024 / 1024),
+            motivo,
             errores: 0,
         });
     }
@@ -687,13 +727,21 @@ pub fn actualizar_catalogo(
     };
     let mapeo_ef = mapeo.or_else(|| config_catalogo(conn).mapeo);
     // Para reportar los errores por fila, leemos también el archivo cuando es
-    // legible; el importe atómico lo hace `importar_archivo`.
-    let (errores_fila, encabezados) = match std::fs::read(&ruta) {
-        Ok(b) => match leer_xlsx(&b, mapeo_ef) {
-            Ok(l) => (l.errores, l.encabezados),
+    // legible y pasó las validaciones de formato/tamaño; el importe atómico lo
+    // hace `importar_archivo`.
+    let meta_ok = std::fs::metadata(&ruta)
+        .map(|m| validar_formato_ruta(&ruta, m.len()).is_none())
+        .unwrap_or(false);
+    let (errores_fila, encabezados) = if meta_ok {
+        match std::fs::read(&ruta) {
+            Ok(b) => match leer_xlsx(&b, mapeo_ef) {
+                Ok(l) => (l.errores, l.encabezados),
+                Err(_) => (vec![], vec![]),
+            },
             Err(_) => (vec![], vec![]),
-        },
-        Err(_) => (vec![], vec![]),
+        }
+    } else {
+        (vec![], vec![])
     };
     let resultado = match importar_archivo(conn, &ruta, mapeo_ef, actor, forzar) {
         Ok(r) => r,

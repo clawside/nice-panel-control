@@ -8,7 +8,7 @@
 
 import type { EstadoReal } from "../lib/real";
 import { cargarCuentasPendientes, refrescarHistorial } from "../lib/real";
-import { duracionLegible, formatearBs } from "../lib/tarifa";
+import { duracionLegible, formatearBs, formatearCentavos } from "../lib/tarifa";
 import { icono } from "../lib/iconos";
 import { escapar, toast } from "../lib/avisos";
 import type { VistaReal } from "./panel-real";
@@ -97,7 +97,7 @@ export function crearVistaHistorialReal(e: EstadoReal): VistaReal {
 
     // Cuentas de sesiones cerradas con saldo pendiente / historial de cuentas.
     const pend = e.cuentasPendientes ?? [];
-    const pendientes = pend.filter((c) => c.saldo_pendiente_ves > 0);
+    const pendientes = pend.filter((c) => c.saldo_pendiente_centavos > 0);
     const filasPend = pendientes
       .map(
         (c) => `
@@ -106,15 +106,15 @@ export function crearVistaHistorialReal(e: EstadoReal): VistaReal {
           <td class="num">${fechaLocal(c.inicio)}</td>
           <td class="num">${c.fin ? fechaLocal(c.fin) : "—"}</td>
           <td class="num der">${formatearBs(c.importe_tiempo_ves)}</td>
-          <td class="num der">${formatearBs(c.subtotal_productos_ves)}${c.productos_vigentes ? ` <span class="cuenta-pill">${c.productos_vigentes} prod.</span>` : ""}</td>
-          <td class="num der">${formatearBs(c.total_ves)}</td>
-          <td class="num der">− ${formatearBs(c.pagado_ves)}</td>
-          <td class="num der"><b class="saldo-pill">${formatearBs(c.saldo_pendiente_ves)}</b></td>
+          <td class="num der">${formatearCentavos(c.subtotal_productos_centavos)}${c.productos_vigentes ? ` <span class="cuenta-pill">${c.productos_vigentes} prod.</span>` : ""}</td>
+          <td class="num der">${formatearCentavos(c.total_centavos)}</td>
+          <td class="num der">− ${formatearCentavos(c.pagado_centavos)}</td>
+          <td class="num der"><b class="saldo-pill">${formatearCentavos(c.saldo_pendiente_centavos)}</b></td>
           <td><button class="btn btn-secundario chico" data-accion="ver-cuenta-cerrada" data-sesion="${escapar(c.sesion_id)}" data-pc="${escapar(c.pc_id)}">Ver cuenta</button></td>
         </tr>`,
       )
       .join("");
-    const totalPend = pendientes.reduce((a, c) => a + c.saldo_pendiente_ves, 0);
+    const totalPend = pendientes.reduce((a, c) => a + c.saldo_pendiente_centavos, 0);
 
     const pcs = [...new Set(h.map((s) => s.pc_nombre))];
     const estados = [...new Set(h.map((s) => s.estado))];
@@ -133,7 +133,7 @@ export function crearVistaHistorialReal(e: EstadoReal): VistaReal {
               <table class="tabla" aria-label="Cuentas con saldo pendiente">
                 <thead><tr><th>PC / Sesión</th><th>Inicio</th><th>Fin</th><th class="der">Tiempo</th><th class="der">Productos</th><th class="der">Total</th><th class="der">Pagado</th><th class="der">Saldo</th><th></th></tr></thead>
                 <tbody>${filasPend}</tbody>
-                <tfoot><tr><td colspan="7">Saldo pendiente total</td><td class="num der"><b>${formatearBs(totalPend)}</b></td><td></td></tr></tfoot>
+                <tfoot><tr><td colspan="7">Saldo pendiente total</td><td class="num der"><b>${formatearCentavos(totalPend)}</b></td><td></td></tr></tfoot>
               </table>
               </div>
             </section>`

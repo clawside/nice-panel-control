@@ -275,8 +275,17 @@ function Asegurar-Config {
       } else {
         Write-Log "  agente.json: ui_sid ya estaba correcto"
       }
+      # Fase 11: también se guarda el nombre del usuario del puesto para que el
+      # servicio informe si hay sesión interactiva (usuario_interactivo).
+      $usuarioActual = $null
+      if ($obj.PSObject.Properties['ui_usuario']) { $usuarioActual = [string]$obj.ui_usuario }
+      if ($Usuario -and $usuarioActual -ne $Usuario) {
+        $obj | Add-Member -NotePropertyName "ui_usuario" -NotePropertyValue $Usuario -Force
+        $cambio = $true
+      }
     } else {
-      Write-Log "  AVISO: no se encontró el usuario '$Usuario' ni su SID; agente.json queda sin ui_sid (el servicio usará AU como fallback)"
+      # Sin SID no hay DACL del pipe del puesto: cancelar (no usar permisos amplios).
+      throw "No se pudo obtener el SID del usuario del puesto '$Usuario'; no se puede proteger el pipe de la interfaz."
     }
     if ($cambio -or $true) {
       # Normaliza a JSON compacto UTF-8 sin BOM (idempotente).
@@ -284,32 +293,73 @@ function Asegurar-Config {
       Escribir-ConfigUtf8SinBom -Ruta $cfgPath -Texto $out
     }
   } catch {
-    Write-Log "  AVISO: no se pudo actualizar ui_sid en ${cfgPath}: $($_.Exception.Message)"
+    Write-Log "  ERROR: no se pudo actualizar la configuración ${cfgPath}: $($_.Exception.Message)"
+    throw
   }
 }
 
 function Aplicar-AclDatos {
-  Write-Log "Aplicando ACL a $DataDir (herencia rota; SYSTEM/Admins F, NT SERVICE\NicePanelAgent M)..."
+  Write-Log "Aplicando ACL a $DataDir (sin herencia; SYSTEM y Administradores F, NT SERVICE\NicePanelAgent M)..."
   $icArgs = @(
     $DataDir, "/inheritance:r", "/grant:r",
     "*S-1-5-18:(OI)(CI)F",
     "*S-1-5-32-544:(OI)(CI)F",
-    "NT SERVICE\${NOMBRE_SERVICIO}:(OI)(CI)M"
+    ("NT SERVICE\" + $NOMBRE_SERVICIO + ":(OI)(CI)M"),
+    "/T", "/C"
   )
   try {
     $prev = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
-    $null = & icacls.exe @icArgs 2>&1
+    $salida = & icacls.exe @icArgs 2>&1
     $rc = $LASTEXITCODE
     $ErrorActionPreference = $prev
     if ($rc -ne 0) {
-      Write-Log "  AVISO: icacls devolvió código $rc; revisar permisos de $DataDir manualmente"
-    } else {
-      Write-Log "  ACL aplicada"
+      Write-Log "  ERROR: icacls devolvió código $rc al aplicar ACL a $DataDir"
+      throw "No se pudieron aplicar las ACL de $DataDir (icacls $rc). Instalación cancelada."
     }
+    Write-Log "  ACL aplicada correctamente"
   } catch {
-    Write-Log "  AVISO: icacls falló: $($_.Exception.Message)"
+    if ($_.Exception.Message -like '*icacls*' -or $_.Exception.Message -like '*ACL*') { throw }
+    throw "No se pudieron aplicar las ACL de $DataDir : $($_.Exception.Message)"
   }
+}
+
+function Verificar-AclDatos {
+  # Verificación estricta: en $DataDir (agente.json, respaldos, logs y demás)
+  # solo pueden tener acceso ACE explícitas (no heredadas) de SYSTEM, el grupo
+  # Administradores y la cuenta del servicio. Cualquier otro principal o ACE
+  # heredada se considera insegura y cancela la instalación.
+  $permitidos = @("S-1-5-18", "S-1-5-32-544")
+  try {
+    $svcSid = (New-Object System.Security.Principal.NTAccount("NT SERVICE\$NOMBRE_SERVICIO")).Translate([System.Security.Principal.SecurityIdentifier]).Value
+    $permitidos += $svcSid
+  } catch {
+    Write-Log "  AVISO: no se resolvió el SID del servicio; se exigirá prefijo S-1-5-80- (servicio) además de SYSTEM/Administradores"
+  }
+  $objetivos = @()
+  $objetivos += Get-Item -LiteralPath $DataDir
+  $objetivos += Get-ChildItem -LiteralPath $DataDir -Recurse -Force -ErrorAction SilentlyContinue
+  foreach ($obj in $objetivos) {
+    $acl = Get-Acl -LiteralPath $obj.FullName
+    foreach ($regla in $acl.Access) {
+      $sid = $null
+      try { $sid = $regla.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value } catch { }
+      if ($null -eq $sid) { throw "ACL de $($obj.FullName): principal no resoluble ($($regla.IdentityReference)). Instalación cancelada." }
+      $esServicio = ($sid -like 'S-1-5-80-*')
+      if ($regla.IsInherited) { throw "ACL de $($obj.FullName): contiene permisos heredados (no debe quedar herencia). Instalación cancelada." }
+      if (-not ($permitidos -contains $sid) -and -not $esServicio) {
+        throw "ACL de $($obj.FullName): acceso para principal no autorizado ($($regla.IdentityReference) / $sid). Instalación cancelada."
+      }
+      if (($regla.FileSystemRights -band [System.Security.AccessControl.FileSystemRights]::ChangePermissions) -or
+          ($regla.FileSystemRights -band [System.Security.AccessControl.FileSystemRights]::TakeOwnership)) {
+        # Administradores y SYSTEM sí pueden cambiar permisos; nadie más.
+        if (-not ($permitidos -contains $sid)) {
+          throw "ACL de $($obj.FullName): $($regla.IdentityReference) puede cambiar permisos sin ser Administradores/SYSTEM. Instalación cancelada."
+        }
+      }
+    }
+  }
+  Write-Log "  ACL verificada en $($objetivos.Count) objeto(s) de $DataDir (solo SYSTEM, Administradores y servicio)"
 }
 
 function Crear-Servicio {
@@ -461,12 +511,43 @@ function Instalar-Completo {
     }
   } catch { }
 
-  Copiar-Binarios
   $sid = Obtener-SidUsuario -Nombre $Usuario
-  if (-not $sid) { Write-Log "  AVISO: no se pudo obtener el SID de '$Usuario'" }
-  Asegurar-Config -SidUsuario $sid
-  Crear-Servicio
+  if (-not $sid) {
+    Write-Log "  ERROR: no se encontró el usuario '$Usuario' o su SID; instalación cancelada (el pipe del puesto exige SID)."
+    throw "No se pudo obtener el SID del usuario del puesto '$Usuario'."
+  }
+  $habiaServicio = $null -ne (Get-Service -Name $NOMBRE_SERVICIO -ErrorAction SilentlyContinue)
+  $cfgPath = Join-Path $DataDir "agente.json"
+  $bakPath = $cfgPath + ".bak"
+  # 1) Proteger el directorio ANTES de copiar secretos (token en agente.json).
   Aplicar-AclDatos
+  Verificar-AclDatos
+  try {
+    Copiar-Binarios
+    Asegurar-Config -SidUsuario $sid
+    Crear-Servicio
+    # Refuerza ACL incluyendo los archivos recién copiados (agente.json/.bak).
+    Aplicar-AclDatos
+    Verificar-AclDatos
+  } catch {
+    Write-Log "  ERROR: instalación cancelada de forma segura: $($_.Exception.Message)"
+    # Restaurar la configuración funcional anterior si existe respaldo.
+    try {
+      if (Test-Path $bakPath) {
+        Copy-Item -Path $bakPath -Destination $cfgPath -Force
+        Write-Log "  agente.json anterior restaurado desde agente.json.bak"
+      }
+    } catch { Write-Log "  AVISO: no se pudo restaurar agente.json.bak: $($_.Exception.Message)" }
+    if (-not $habiaServicio) {
+      try {
+        $null = Invoke-Sc -Argumentos @("stop", $NOMBRE_SERVICIO) -PermitirFallo
+        $null = Invoke-Sc -Argumentos @("delete", $NOMBRE_SERVICIO) -PermitirFallo
+      } catch { }
+    } else {
+      try { Start-Service -Name $NOMBRE_SERVICIO -ErrorAction SilentlyContinue } catch { }
+    }
+    throw
+  }
   Aplicar-PoliticasUsuario -Nombre $Usuario
   Iniciar-Servicio
   Registrar-TareaUI

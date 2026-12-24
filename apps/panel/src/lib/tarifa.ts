@@ -107,3 +107,27 @@ export function duracionLegible(min: number): string {
   const m = min % 60;
   return h > 0 ? `${h} h ${m} min` : `${m} min`;
 }
+
+/** Formatea céntimos exactos sin float: 12050 → "Bs. 120,50". */
+export function formatearCentavos(centavos: number): string {
+  const c = Math.max(0, Math.trunc(centavos));
+  const ent = Math.floor(c / 100);
+  const dec = String(c % 100).padStart(2, "0");
+  return `Bs. ${formatearMiles(ent)},${dec}`;
+}
+
+/** Texto editable (decimal con punto) desde céntimos: 12050 → "120.50". */
+export function centavosATexto(centavos: number): string {
+  const c = Math.max(0, Math.trunc(centavos));
+  return `${Math.floor(c / 100)}.${String(c % 100).padStart(2, "0")}`;
+}
+
+/** Convierte un monto en Bs. escrito por el usuario a céntimos SIN float. */
+export function parsearBsACentavos(texto: string): number | null {
+  const t = texto.trim().replace(/\s/g, "").replace(/^Bs\.?/i, "");
+  if (!/^[0-9]+([.,][0-9]{1,2})?$/.test(t)) return null;
+  const norm = t.replace(",", ".");
+  const [ent, dec = ""] = norm.split(".");
+  const cent = parseInt(ent, 10) * 100 + parseInt((dec + "00").slice(0, 2), 10);
+  return Number.isSafeInteger(cent) && cent > 0 ? cent : null;
+}

@@ -475,7 +475,7 @@ function aplicarCuenta(r: CuentaResp, sesionId: string) {
 export async function agregarConsumo(
   nombre: string,
   cantidad: number,
-  precioUnitarioVes: number,
+  precioUnitarioCentavos: number,
 ): Promise<boolean> {
   const token = estado.token;
   const abierta = estado.cuentaAbierta;
@@ -487,7 +487,7 @@ export async function agregarConsumo(
       abierta.sesionId,
       nombre,
       cantidad,
-      precioUnitarioVes,
+      precioUnitarioCentavos,
       nuevaClaveConsumo("add"),
     );
     aplicarCuenta(r, abierta.sesionId);
@@ -505,14 +505,14 @@ export async function agregarConsumo(
 export async function corregirConsumo(
   consumoId: string,
   cantidad: number,
-  precioUnitarioVes: number,
+  precioUnitarioCentavos: number,
   motivo: string | null,
 ): Promise<boolean> {
   const token = estado.token;
   const abierta = estado.cuentaAbierta;
   if (!token || !abierta) return false;
   try {
-    const r = await panelConsumoCorregir(estado.cfg, token, consumoId, cantidad, precioUnitarioVes, motivo);
+    const r = await panelConsumoCorregir(estado.cfg, token, consumoId, cantidad, precioUnitarioCentavos, motivo);
     aplicarCuenta(r, abierta.sesionId);
     await refrescarCuentaAbierta();
     return true;
@@ -581,13 +581,13 @@ export async function revertirPagoLinea(consumoId: string, motivo: string | null
 /** Registra un pago manual (cobrado en Saint) sobre el saldo de la sesión. */
 export async function registrarPagoCuenta(
   sesionId: string,
-  importeVes: number,
+  importeCentavos: number,
   referencia: string | null,
 ): Promise<boolean> {
   const token = estado.token;
   if (!token) return false;
   try {
-    const r = await panelCuentaPago(estado.cfg, token, sesionId, importeVes, referencia, nuevaClaveConsumo("pago"));
+    const r = await panelCuentaPago(estado.cfg, token, sesionId, importeCentavos, referencia, nuevaClaveConsumo("pago"));
     aplicarCuenta(r, sesionId);
     if (estado.cuentaAbierta?.sesionId === sesionId) await refrescarCuentaAbierta();
     else actualizar((e) => {
@@ -648,7 +648,7 @@ export function pararSondeo() {
 }
 
 /** ¿La PC está disponible según el servidor? Solo con latido reciente. */
-export function estadoPcReal(pc: PcServidor): "disponible" | "en_uso" | "desconectada" | "interrumpida" {
+export function estadoPcReal(pc: PcServidor): "disponible" | "en_uso" | "desconectada" | "interrumpida" | "sin_interfaz" {
   return pc.estado;
 }
 

@@ -7,7 +7,7 @@
 //   marcar pagado en Saint, revertir y registrar pago del saldo.
 // - El historial de cambios (auditoría) se ve al final.
 
-import { formatearBs, formatearCronometro } from "../lib/tarifa";
+import { formatearBs, formatearCentavos, formatearCronometro, centavosATexto, parsearBsACentavos } from "../lib/tarifa";
 import { icono } from "../lib/iconos";
 import { escapar } from "../lib/avisos";
 import type { CambioConsumo, Consumo, CuentaSesion, CatalogoProducto, EscanearResp } from "../lib/red";
@@ -37,20 +37,20 @@ function filaConsumo(c: Consumo, soloLectura: boolean, editando: boolean): strin
   const etiqueta =
     c.estado === "pendiente" ? "Pendiente" : c.estado === "pagado" ? "Pagado en Saint" : "Anulado";
   return `
-    <li class="consumo-fila estado-${c.estado}" data-consumo="${escapar(c.id)}" data-cantidad="${c.cantidad}" data-precio="${c.precio_unitario_ves}">
+    <li class="consumo-fila estado-${c.estado}" data-consumo="${escapar(c.id)}" data-cantidad="${c.cantidad}" data-precio="${c.precio_unitario_centavos}">
       <div class="consumo-info">
         <div class="consumo-nombre">
           <span>${escapar(c.nombre)}</span>
           <span class="consumo-badge ${c.estado}">${etiqueta}</span>
         </div>
         <div class="consumo-meta">
-          ${c.codigo ? `<span class="consumo-codigo" title="Código de barras">${escapar(c.codigo)}</span> · ` : ""}${c.cantidad} × ${formatearBs(c.precio_unitario_ves)} ·
+          ${c.codigo ? `<span class="consumo-codigo" title="Código de barras">${escapar(c.codigo)}</span> · ` : ""}${c.cantidad} × ${formatearCentavos(c.precio_unitario_centavos)} ·
           ${escapar(c.agregado_por)} · ${fechaCorta(c.agregado_en)}
           ${esPagado && c.pagado_por ? ` · cobró ${escapar(c.pagado_por)} ${fechaCorta(c.pagado_en)}${c.referencia ? ` · ref. ${escapar(c.referencia)}` : ""}` : ""}
           ${esAnulado && c.motivo_anulacion ? ` · ${escapar(c.motivo_anulacion)}` : ""}
         </div>
       </div>
-      <div class="consumo-importe">${formatearBs(c.importe_ves)}</div>
+      <div class="consumo-importe">${formatearCentavos(c.importe_centavos)}</div>
       ${
         soloLectura
           ? ""
@@ -74,7 +74,7 @@ function cuerpoEdicion(c: Consumo): string {
   return `
     <form class="consumo-editar" data-editar="${escapar(c.id)}">
       <label>Cantidad <input type="number" min="1" max="999" step="1" name="cantidad" value="${c.cantidad}" required /></label>
-      <label>Precio unitario (Bs.) <input type="number" min="1" step="1" name="precio" value="${c.precio_unitario_ves}" required /></label>
+      <label>Precio unitario (Bs., hasta 2 decimales) <input type="number" min="0.01" step="0.01" name="precio" value="${centavosATexto(c.precio_unitario_centavos)}" required /></label>
       <label>Motivo <input type="text" name="motivo" maxlength="120" placeholder="Opcional (queda en auditoría)" /></label>
       <button class="btn btn-primario chico" type="submit">Guardar corrección</button>
       <button class="btn btn-ghost chico" type="button" data-cuenta-accion="cancelar-edicion">Cancelar</button>
@@ -117,14 +117,14 @@ function htmlEscaneoResultado(ui: EstadoCuentaUI): string {
   if (r.encontrado) {
     const p = r.producto;
     const mas = r.incrementado ? ' <span class="escaner-sub">(+1)</span>' : "";
-    return `<div class="escaner-ok" role="status">${icono("check", 13)} <b>${escapar(p?.descripcion ?? "")}</b>${mas} · ${formatearBs(p?.precio_ves ?? 0)} · ${escapar(p?.codigo ?? "")}</div>`;
+    return `<div class="escaner-ok" role="status">${icono("check", 13)} <b>${escapar(p?.descripcion ?? "")}</b>${mas} · ${formatearCentavos(p?.precio_centavos ?? 0)} · ${escapar(p?.codigo ?? "")}</div>`;
   }
   const consulta = ui.busqueda?.consulta ?? "";
   const resultados = ui.busqueda?.resultados ?? [];
   const items = resultados
     .map(
       (p) =>
-        `<li><button class="btn btn-ghost chico" type="button" data-cuenta-accion="agregar-codigo" data-codigo="${escapar(p.codigo)}"><b>${escapar(p.codigo)}</b> · ${escapar(p.descripcion)} · ${formatearBs(p.precio_ves)}</button></li>`,
+        `<li><button class="btn btn-ghost chico" type="button" data-cuenta-accion="agregar-codigo" data-codigo="${escapar(p.codigo)}"><b>${escapar(p.codigo)}</b> · ${escapar(p.descripcion)} · ${formatearCentavos(p.precio_centavos)}</button></li>`,
     )
     .join("");
   const vacio = ui.busqueda && resultados.length === 0 ? `<div class="escaner-sub">Sin coincidencias en el catálogo.</div>` : "";
@@ -162,7 +162,7 @@ export function htmlPanelCuenta(ui: EstadoCuentaUI, cerrando: boolean): string {
     ? `<div class="cuenta-pagos-lista">${c.pagos
         .map(
           (p) =>
-            `<span class="chip">${icono("check", 11)} ${formatearBs(p.importe_ves)} · ${escapar(p.registrado_por)} · ${fechaCorta(p.registrado_en)}${p.referencia ? ` · ${escapar(p.referencia)}` : ""}</span>`,
+            `<span class="chip">${icono("check", 11)} ${formatearCentavos(p.importe_centavos)} · ${escapar(p.registrado_por)} · ${fechaCorta(p.registrado_en)}${p.referencia ? ` · ${escapar(p.referencia)}` : ""}</span>`,
         )
         .join("")}</div>`
     : "";
@@ -185,7 +185,7 @@ export function htmlPanelCuenta(ui: EstadoCuentaUI, cerrando: boolean): string {
       <form class="cuenta-form" data-cuenta-form autocomplete="off">
         <input name="nombre" type="text" maxlength="80" placeholder="Producto o servicio (ej. agua, impresión)" required />
         <input name="cantidad" type="number" min="1" max="999" step="1" value="1" aria-label="Cantidad" required />
-        <input name="precio" type="number" min="1" step="1" placeholder="Bs. unitario" aria-label="Precio unitario en Bs." required />
+        <input name="precio" type="number" min="0.01" step="0.01" placeholder="Bs. unitario (120.50)" aria-label="Precio unitario en Bs." required />
         <button class="btn btn-primario chico" type="submit" ${cerrando ? "disabled" : ""}>${icono("rayo", 12)} Agregar</button>
       </form>
       ${cerrando ? `<p class="cuenta-nota">${icono("info", 12)} Sesión cerrada: su cuenta queda congelada para cobro y pagos manuales en Saint. No se pueden agregar productos.</p>` : ""}
@@ -195,18 +195,18 @@ export function htmlPanelCuenta(ui: EstadoCuentaUI, cerrando: boolean): string {
       <div class="cuenta-resumen">
         <div><span>Tiempo de uso</span><span class="der">${formatearCronometro(c.duracion_acreditada_seg * 1000)}</span></div>
         <div><span>Importe del cyber</span><span class="der">${formatearBs(c.importe_tiempo_ves)}</span></div>
-        <div><span>Subtotal productos</span><span class="der">${formatearBs(c.subtotal_productos_ves)}</span></div>
-        <div class="total"><span>Total acumulado</span><span class="der">${formatearBs(c.total_ves)}</span></div>
-        <div class="pagado"><span>Ya pagado en Saint</span><span class="der">− ${formatearBs(c.pagado_ves)}</span></div>
-        <div class="saldo"><span>Saldo pendiente</span><span class="der">${formatearBs(c.saldo_pendiente_ves)}</span></div>
+        <div><span>Subtotal productos</span><span class="der">${formatearCentavos(c.subtotal_productos_centavos)}</span></div>
+        <div class="total"><span>Total acumulado</span><span class="der">${formatearCentavos(c.total_centavos)}</span></div>
+        <div class="pagado"><span>Ya pagado en Saint</span><span class="der">− ${formatearCentavos(c.pagado_centavos)}</span></div>
+        <div class="saldo"><span>Saldo pendiente</span><span class="der">${formatearCentavos(c.saldo_pendiente_centavos)}</span></div>
       </div>
       ${pagos}
 
       ${
-        c.saldo_pendiente_ves > 0
+        c.saldo_pendiente_centavos > 0
           ? `<form class="cuenta-pago" data-cuenta-pago>
         <label>Pago manual del saldo (Bs.)
-          <input name="importe" type="number" min="1" max="${c.saldo_pendiente_ves}" step="1" value="${c.saldo_pendiente_ves}" required />
+          <input name="importe" type="number" min="0.01" max="${centavosATexto(c.saldo_pendiente_centavos)}" step="0.01" value="${centavosATexto(c.saldo_pendiente_centavos)}" required />
         </label>
         <label>Referencia (opcional)
           <input name="referencia" type="text" maxlength="80" placeholder="Ref. de Saint" />
@@ -272,9 +272,9 @@ export function montarPanelCuenta(
       const fd = new FormData(form);
       const nombre = String(fd.get("nombre") ?? "").trim();
       const cantidad = Number(fd.get("cantidad") ?? 0);
-      const precio = Number(fd.get("precio") ?? 0);
-      if (!nombre || !Number.isInteger(cantidad) || cantidad < 1 || !Number.isInteger(precio) || precio < 1) {
-        alert("Completa nombre, cantidad y precio (enteros mayores que cero).");
+      const precio = parsearBsACentavos(String(fd.get("precio") ?? ""));
+      if (!nombre || !Number.isInteger(cantidad) || cantidad < 1 || precio === null) {
+        alert("Completa nombre, cantidad y precio (en Bs., hasta 2 decimales, mayor que cero).");
         return;
       }
       await acciones.alAgregar(nombre, cantidad, precio);
@@ -288,10 +288,10 @@ export function montarPanelCuenta(
       const id = form.dataset.editar!;
       const fd = new FormData(form);
       const cantidad = Number(fd.get("cantidad") ?? 0);
-      const precio = Number(fd.get("precio") ?? 0);
+      const precio = parsearBsACentavos(String(fd.get("precio") ?? ""));
       const motivo = String(fd.get("motivo") ?? "").trim() || null;
-      if (!Number.isInteger(cantidad) || cantidad < 1 || !Number.isInteger(precio) || precio < 1) {
-        alert("Cantidad y precio deben ser enteros mayores que cero.");
+      if (!Number.isInteger(cantidad) || cantidad < 1 || precio === null) {
+        alert("Cantidad y precio deben ser válidos (precio en Bs., hasta 2 decimales).");
         return;
       }
       await acciones.alEditar(id, cantidad, precio, motivo);
@@ -300,10 +300,10 @@ export function montarPanelCuenta(
     if (form.matches("[data-cuenta-pago]")) {
       ev.preventDefault();
       const fd = new FormData(form);
-      const importe = Number(fd.get("importe") ?? 0);
+      const importe = parsearBsACentavos(String(fd.get("importe") ?? ""));
       const referencia = String(fd.get("referencia") ?? "").trim() || null;
-      if (!Number.isInteger(importe) || importe < 1) {
-        alert("El importe debe ser un entero mayor que cero.");
+      if (importe === null) {
+        alert("El importe debe ser válido (en Bs., hasta 2 decimales, mayor que cero).");
         return;
       }
       await acciones.alRegistrarPago(importe, referencia);

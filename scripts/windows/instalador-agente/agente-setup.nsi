@@ -4,20 +4,24 @@
 ;
 ; Asistente en español:
 ;   Bienvenida -> (Mantenimiento si ya hay instalación) -> Servidor (IP/puerto
-;   + huella TLS verificada) -> Estación (PC-XX) y autorización admin ->
-;   Prueba de conexión -> Instalar -> Listo.
+;   + huella TLS verificada) -> Estación (PC-XX) y código de enrolamiento de
+;   un solo uso -> Prueba de conexión -> Instalar -> Listo.
 ;
 ; Instala: servicio Windows NicePanelAgent (auto, session 0), interfaz de
 ; puesto (nice-panel-puesto.exe) en la sesión del usuario estándar (Cyber por
 ; defecto), configuración agente.json y tarea de la interfaz al iniciar sesión.
-; No contiene contraseñas ni tokens: se enrola en el momento con credenciales
-; de administrador escritas en el asistente.
+; Fase 11: no pide contraseñas de administrador. El enrolamiento usa un
+; código de un solo uso (generado en el panel: Configuración → Estaciones),
+; con caducidad y revocable. El código se pasa al helper por un archivo
+; temporal que se borra al leerlo; el token se guarda solo en agente.json con
+; ACL restringida a SYSTEM, Administradores y NT SERVICE\NicePanelAgent.
 ;
 ; Modo silencioso / desatendido:
 ;   NicePanel-Agent-Setup.exe /S /SERVIDOR=192.168.1.10 /PUERTO=8787 ^
-;     /HUELLA=<64 hex> /PCID=PC-02 /ADMIN=admin /CLAVE=<clave> ^
+;     /HUELLA=<64 hex> /PCID=PC-02 /CODIGO_ARCHIVO=C:\ruta\codigo.txt ^
 ;     /USUARIO=Cyber [/ACCION=instalar|reparar|actualizar|desinstalar] ^
 ;     [/BORRARDATOS=1]
+;   (El código de enrolamiento se lee de un archivo; nunca va en los argumentos.)
 ;
 ; Compilar (NSIS 3.x Unicode):
 ;   makensis /INPUTCHARSET UTF8 /DPAYLOAD_DIR="<carpeta>" /DICON_FILE="<ico>" ^
@@ -101,8 +105,7 @@ Var SrvHost
 Var SrvPuerto
 Var HuellaVal
 Var PcIdVal
-Var AdminUsr
-Var AdminPwd
+Var Codigo
 Var PuestoUsr
 Var ResDir
 Var PsExe
@@ -114,8 +117,7 @@ Var hHuellaLbl
 Var hHuella
 Var hChkHuella
 Var hPcId
-Var hAdminUsr
-Var hAdminPwd
+Var hCodigo
 Var hPuestoUsr
 Var hPruebaLbl
 Var hBtnProbar
@@ -152,8 +154,7 @@ Function .onInit
   StrCpy $SrvPuerto "8787"
   StrCpy $HuellaVal ""
   StrCpy $PcIdVal "PC-01"
-  StrCpy $AdminUsr "admin"
-  StrCpy $AdminPwd ""
+  StrCpy $Codigo ""
   StrCpy $PuestoUsr "Cyber"
 
   ; ¿Hay una instalación previa?
@@ -213,13 +214,14 @@ Function .onInit
     ${If} $0 != ""
       StrCpy $PcIdVal $0
     ${EndIf}
-    ${GetOptions} $R0 "/ADMIN=" $0
+    ${GetOptions} $R0 "/CODIGO_ARCHIVO=" $0
     ${If} $0 != ""
-      StrCpy $AdminUsr $0
-    ${EndIf}
-    ${GetOptions} $R0 "/CLAVE=" $0
-    ${If} $0 != ""
-      StrCpy $AdminPwd $0
+      ClearErrors
+      FileOpen $9 "$0" r
+      ${If} $9 != ""
+        FileRead $9 $Codigo
+        FileClose $9
+      ${EndIf}
     ${EndIf}
     ${GetOptions} $R0 "/USUARIO=" $0
     ${If} $0 != ""
@@ -241,6 +243,19 @@ FunctionEnd
 ; ============================================================================
 ;  Utilidades: llamar al helper y leer su resultado
 ; ============================================================================
+; Escribe el código de enrolamiento en un archivo temporal del instalador para
+; pasarlo al helper sin exponerlo en la línea de comandos. El helper lo lee y
+; lo borra de inmediato; $PLUGINSDIR se elimina al salir.
+Function PrepararCodigoTmp
+  ClearErrors
+  Delete "$PLUGINSDIR\codigo.txt"
+  FileOpen $9 "$PLUGINSDIR\codigo.txt" w
+  ${If} $9 != ""
+    FileWrite $9 "$Codigo"
+    FileClose $9
+  ${EndIf}
+FunctionEnd
+
 ; In: $R0 = argumentos extra del helper. Out: $R9 = código de salida (0 = ok).
 Function LlamarHelper
   nsExec::ExecToStack '"$PsExe" -NoProfile -ExecutionPolicy Bypass -File "$PLUGINSDIR\payload\np-agente-setup.ps1" -SalidaDir "$ResDir" $R0'
@@ -437,38 +452,28 @@ Function pgEstacionCreate
   Pop $0
   ${NSD_CreateText} 0 9u 30% 13u "$PcIdVal"
   Pop $hPcId
-  ${NSD_CreateLabel} 0 25u 100% 9u "Usuario administrador del panel (autoriza el enrolamiento; no se guarda):"
+  ${NSD_CreateLabel} 0 25u 100% 17u "Código de enrolamiento (genérelo en el panel: Configuración → Estaciones; un solo uso, vence en 15 min):"
   Pop $0
-  ${NSD_CreateText} 0 34u 40% 13u "$AdminUsr"
-  Pop $hAdminUsr
-  ${NSD_CreateLabel} 0 50u 100% 9u "Contraseña del administrador del panel (solo se usa en este momento):"
+  ${NSD_CreateText} 0 43u 40% 13u "$Codigo"
+  Pop $hCodigo
+  ${NSD_CreateLabel} 0 60u 100% 17u "Usuario estándar de Windows de la interfaz de puesto (pantalla de bloqueo); debe existir aquí. Por defecto Cyber."
   Pop $0
-  ${NSD_CreatePassword} 0 59u 40% 13u ""
-  Pop $hAdminPwd
-  ${NSD_SetText} $hAdminPwd "$AdminPwd"
-  ${NSD_CreateLabel} 0 75u 100% 17u "Usuario estándar de Windows de la interfaz de puesto (pantalla de bloqueo); debe existir aquí. Por defecto Cyber."
-  Pop $0
-  ${NSD_CreateText} 0 93u 40% 13u "$PuestoUsr"
+  ${NSD_CreateText} 0 78u 40% 13u "$PuestoUsr"
   Pop $hPuestoUsr
-  ${NSD_CreateLabel} 0 110u 100% 17u "El token de esta estación se guarda localmente con permisos de administrador (C:\ProgramData\NicePanel\agente); la contraseña no se guarda."
+  ${NSD_CreateLabel} 0 96u 100% 20u "Ya no se piden contraseñas de administrador. El código se lee de un archivo temporal que se borra al instante y el token se guarda con permisos restringidos (C:\ProgramData\NicePanel\agente)."
   nsDialogs::Show
 FunctionEnd
 
 Function pgEstacionLeave
   ${NSD_GetText} $hPcId $PcIdVal
-  ${NSD_GetText} $hAdminUsr $AdminUsr
-  ${NSD_GetText} $hAdminPwd $AdminPwd
+  ${NSD_GetText} $hCodigo $Codigo
   ${NSD_GetText} $hPuestoUsr $PuestoUsr
   ${If} $PcIdVal == ""
     MessageBox MB_ICONEXCLAMATION "Escriba el nombre de la estación (por ejemplo PC-01)."
     Abort
   ${EndIf}
-  ${If} $AdminUsr == ""
-    MessageBox MB_ICONEXCLAMATION "Escriba el usuario administrador del panel."
-    Abort
-  ${EndIf}
-  ${If} $AdminPwd == ""
-    MessageBox MB_ICONEXCLAMATION "Escriba la contraseña del administrador del panel."
+  ${If} $Codigo == ""
+    MessageBox MB_ICONEXCLAMATION "Escriba el código de enrolamiento que muestra el panel (Configuración → Estaciones)."
     Abort
   ${EndIf}
   ${If} $PuestoUsr == ""
@@ -484,10 +489,10 @@ Function pgPruebaCreate
   ${If} $Modo != "instalar"
     Abort
   ${EndIf}
-  !insertmacro MUI_HEADER_TEXT "Prueba de conexión" "Verificando el servidor, la huella TLS y las credenciales de administrador."
+  !insertmacro MUI_HEADER_TEXT "Prueba de conexión" "Verificando el servidor, la huella TLS y el código de enrolamiento."
   nsDialogs::Create 1018
   Pop $0
-  ${NSD_CreateLabel} 0 0u 100% 22u "Se comprobará: huella TLS fijada, respuesta del panel, usuario administrador y que el usuario del puesto exista en esta PC. No se instala nada todavía."
+  ${NSD_CreateLabel} 0 0u 100% 22u "Se comprobará: huella TLS fijada, respuesta del panel, el código de enrolamiento (sin consumirlo) y que el usuario del puesto exista en esta PC. No se instala nada todavía."
   Pop $0
   ${NSD_CreateLabel} 0 26u 100% 66u "Probando conexión..."
   Pop $hPruebaLbl
@@ -502,7 +507,8 @@ FunctionEnd
 Function EjecutarPrueba
   StrCpy $hPruebaOk "0"
   StrCpy $hPruebaMsg "Probando conexión con $SrvHost`:$SrvPuerto ..."
-  StrCpy $R0 '-Modo probar -ServidorHost "$SrvHost" -Puerto "$SrvPuerto" -Huella "$HuellaVal" -PcId "$PcIdVal" -UsuarioAdmin "$AdminUsr" -ClaveAdmin "$AdminPwd" -UsuarioPuesto "$PuestoUsr"'
+  Call PrepararCodigoTmp
+  StrCpy $R0 '-Modo probar -ServidorHost "$SrvHost" -Puerto "$SrvPuerto" -Huella "$HuellaVal" -PcId "$PcIdVal" -CodigoArchivo "$PLUGINSDIR\codigo.txt" -UsuarioPuesto "$PuestoUsr"'
   Call LlamarHelper
   Call LeerResultado
   ${If} $R0 == "1"
@@ -525,7 +531,7 @@ FunctionEnd
 
 Function pgPruebaLeave
   ${If} $hPruebaOk != "1"
-    MessageBox MB_ICONEXCLAMATION "La prueba de conexión no pasó. Use «Probar de nuevo» o vuelva atrás (botón Atrás) para corregir servidor, puerto, huella, estación o credenciales."
+    MessageBox MB_ICONEXCLAMATION "La prueba de conexión no pasó. Use «Probar de nuevo» o vuelva atrás (botón Atrás) para corregir servidor, puerto, huella, estación o código."
     Abort
   ${EndIf}
 FunctionEnd
@@ -543,7 +549,8 @@ Section "Instalar"
 
   ${If} $Modo == "instalar"
     DetailPrint "== Enrolando la estación $PcIdVal en $SrvHost`:$SrvPuerto =="
-    StrCpy $R0 '-Modo enrolar -ServidorHost "$SrvHost" -Puerto "$SrvPuerto" -Huella "$HuellaVal" -PcId "$PcIdVal" -UsuarioAdmin "$AdminUsr" -ClaveAdmin "$AdminPwd" -UsuarioPuesto "$PuestoUsr" -SalidaConfig "$PLUGINSDIR\payload\agente.json"'
+    Call PrepararCodigoTmp
+    StrCpy $R0 '-Modo enrolar -ServidorHost "$SrvHost" -Puerto "$SrvPuerto" -Huella "$HuellaVal" -PcId "$PcIdVal" -CodigoArchivo "$PLUGINSDIR\codigo.txt" -UsuarioPuesto "$PuestoUsr" -SalidaConfig "$PLUGINSDIR\payload\agente.json"'
     Call LlamarHelper
     ${If} $R9 != "0"
       Call LeerResultado
@@ -560,6 +567,7 @@ Section "Instalar"
   ${EndIf}
   Pop $R9
   Pop $R8
+  Delete "$PLUGINSDIR\payload\agente.json"
   ${If} $R8 != ""
     DetailPrint "$R8"
   ${EndIf}

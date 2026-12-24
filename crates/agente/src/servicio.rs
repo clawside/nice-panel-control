@@ -13,6 +13,7 @@
 //!   ~100 ms (ConnectNamedPipe / PeekNamedPipe) para poder atender la señal de
 //!   parada del SCM sin hilos bloqueados.
 
+use windows_sys::Win32::System::Pipes::DisconnectNamedPipe;
 use crate::{log_archivo, un_heartbeat_con_estado, EstadoPuesto, MensajeAck, MensajeEstado, MotivoPuesto};
 use crate::{
     a_instruccion, construir_cliente, siguiente_backoff, ConfigAgente, EstadoAgente, Instruccion,
@@ -49,6 +50,17 @@ pub const NOMBRE_PIPE: &str = r"\\.\pipe\NicePanelAgentPuesto";
 const NOMBRE_SERVICIO: &str = "NicePanelAgent";
 
 const ERROR_PIPE_CONNECTED: u32 = 535;
+/// Fase 11: rechaza clientes remotos aunque el pipe sea local por defecto.
+const PIPE_REJECT_REMOTE_CLIENTS: u32 = 0x0000_0008;
+/// Tamaño máximo aceptado de una línea JSON de la interfaz (ACK).
+const MAX_MENSAJE_PIPE: usize = 1024;
+
+/// SID de usuario local válido y sin caracteres que puedan alterar el SDDL.
+fn sid_valido(s: &str) -> bool {
+    s.starts_with("S-1-")
+        && s.len() <= 128
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
 const ERROR_PIPE_LISTENING: u32 = 536;
 const ERROR_NO_DATA: u32 = 232;
 
@@ -141,13 +153,22 @@ fn correr(cfg_path: &str, log: &Path) -> Result<(), String> {
             "config: dev_insecure solo vale contra localhost".into(),
         );
     }
-    let sid_ui = cfg
+    // Fase 11: sin SID de la interfaz del puesto no se arranca el pipe (nada
+    // de permisos generales «AU» como respaldo).
+    let sid_ui = match cfg
         .ui_sid
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("AU")
-        .to_string();
+        .filter(|s| !s.is_empty() && sid_valido(s))
+    {
+        Some(s) => s.to_string(),
+        None => {
+            return fallo(
+                log,
+                "config: ui_sid inválido o ausente (S-1-5-21-…); el servicio no expone el pipe de puesto sin el SID del usuario estándar".into(),
+            );
+        }
+    };
     log_svc(
         log,
         &format!(
@@ -401,14 +422,12 @@ struct Seguridad {
 
 impl Seguridad {
     fn nuevo(sid_ui: &str) -> Option<Self> {
-        let sid = {
-            let s = sid_ui.trim();
-            if s.is_empty() {
-                "AU"
-            } else {
-                s
-            }
-        };
+        let sid = sid_ui.trim();
+        if !sid_valido(sid) {
+            return None;
+        }
+        // DACL protegida: solo SYSTEM, Administradores y el SID del usuario
+        // estándar del puesto (sin Authenticated Users ni herencia).
         let sddl = format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{sid})");
         let w = wide(&sddl);
         let mut psd: *mut core::ffi::c_void = std::ptr::null_mut();
@@ -454,7 +473,7 @@ fn crear_pipe(sa: Option<&SECURITY_ATTRIBUTES>) -> HANDLE {
         CreateNamedPipeW(
             nombre.as_ptr(),
             PIPE_ACCESS_DUPLEX,
-            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_NOWAIT,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS,
             PIPE_UNLIMITED_INSTANCES,
             4096,
             4096,
@@ -488,19 +507,21 @@ fn escribir_linea(handle: HANDLE, texto: &str) -> bool {
 fn hilo_pipe(ui: Arc<Mutex<UiEstado>>, stop: Arc<AtomicBool>, sid_ui: String, log: PathBuf) {
     let seguridad = Seguridad::nuevo(&sid_ui);
     if seguridad.is_none() {
+        // Fail-safe: sin DACL aplicable NO se crea el pipe (nunca permisos amplios).
         log_svc(
             &log,
             &format!(
-                "pipe: no se pudo construir el SDDL para ui_sid={sid_ui}; se usará DACL por defecto"
+                "pipe: no se pudo construir el SDDL/DACL para ui_sid={sid_ui}; el pipe NO se expone"
             ),
         );
-    } else {
-        log_svc(&log, &format!("pipe: escuchando en {NOMBRE_PIPE} (ui_sid={sid_ui})"));
+        return;
     }
+    log_svc(&log, &format!("pipe: escuchando en {NOMBRE_PIPE} (ui_sid={sid_ui}, solo local)"));
+    let seguridad = seguridad.unwrap();
 
     while !stop.load(Ordering::SeqCst) {
-        let sa = seguridad.as_ref().map(|s| s.sa());
-        let handle = crear_pipe(sa.as_ref());
+        let sa = seguridad.sa();
+        let handle = crear_pipe(Some(&sa));
         if handle.is_null() {
             log_svc(
                 &log,
@@ -650,21 +671,47 @@ fn hilo_pipe(ui: Arc<Mutex<UiEstado>>, stop: Arc<AtomicBool>, sid_ui: String, lo
                     }
                     match serde_json::from_str::<MensajeAck>(&texto) {
                         Ok(ack) => {
-                            if let Ok(mut g) = ui.lock() {
-                                g.confirmado = Some(ack.ack);
+                            // Fase 11: solo vale el ACK del estado DESEADO actual
+                            // (no confirmaciones viejas ni estados inventados).
+                            let deseado = match ui.lock() {
+                                Ok(g) => g.deseado,
+                                Err(_) => None,
+                            };
+                            if deseado == Some(ack.ack) {
+                                if let Ok(mut g) = ui.lock() {
+                                    g.confirmado = Some(ack.ack);
+                                }
+                                log_svc(
+                                    &log,
+                                    &format!("pipe: ACK verificado: {}", ack.ack.as_str()),
+                                );
+                            } else {
+                                log_svc(
+                                    &log,
+                                    &format!(
+                                        "pipe: ACK ignorado ({} no coincide con el estado deseado)",
+                                        ack.ack.as_str()
+                                    ),
+                                );
                             }
-                            log_svc(
-                                &log,
-                                &format!("pipe: ACK recibido: {}", ack.ack.as_str()),
-                            );
                         }
                         Err(_) => {
-                            log_svc(&log, &format!("pipe: línea desconocida: {texto}"));
+                            log_svc(&log, "pipe: línea JSON inválida (descartada)");
                         }
                     }
                 }
-                if recibido.len() > 4096 {
+                if recibido.len() > MAX_MENSAJE_PIPE {
+                    log_svc(
+                        &log,
+                        &format!(
+                            "pipe: mensaje de la interfaz demasiado grande (> {MAX_MENSAJE_PIPE} bytes); desconectando"
+                        ),
+                    );
                     recibido.clear();
+                    unsafe {
+                        DisconnectNamedPipe(handle);
+                    }
+                    break;
                 }
             }
             std::thread::sleep(Duration::from_millis(100));

@@ -16,6 +16,11 @@ import {
   refrescarHistorial,
   refrescarEstado,
 } from "../lib/real";
+import {
+  panelCodigoEnrolamiento,
+  panelRevocarCodigoEnrolamiento,
+  type CodigoEnrolamientoResp,
+} from "../lib/red";
 import { formatearBs } from "../lib/tarifa";
 import { icono } from "../lib/iconos";
 import { escapar, toast } from "../lib/avisos";
@@ -25,6 +30,41 @@ import type { VistaReal } from "./panel-real";
 
 
 /** Sección «Catálogo de productos (Excel)» (fase 7). */
+function htmlCajaCodigo(cod: CodigoEnrolamientoResp | null): string {
+  if (!cod) return `<p class="desc" style="margin-top:10px">No hay ningún código mostrado. El código es de un solo uso, vence (15 min por defecto) y puede revocarse.</p>`;
+  const fecha = new Date(cod.expira_en);
+  const hora = Number.isNaN(fecha.getTime()) ? cod.expira_en : fecha.toLocaleTimeString("es-VE", { hour: "2-digit", minute: "2-digit" });
+  return `<div class="catalogo-import ok" role="status" data-codigo-box>
+    <b>${icono("escudo", 14)} Código de instalación para ${escapar(cod.pc_id)}</b>
+    <div style="font-size:22px;letter-spacing:2px;margin:8px 0"><code data-codigo-valor>${escapar(cod.codigo)}</code></div>
+    <div class="desc">Vence a las ${escapar(hora)} · un solo uso · no se guarda en claro en el servidor.</div>
+    <div class="fila-botones" style="margin-top:8px">
+      <button class="btn btn-secundario chico" type="button" data-accion="copiar-codigo">${icono("lista", 13)} Copiar código</button>
+      <button class="btn btn-ghost chico" type="button" data-accion="rev-codigo">Revocar códigos de ${escapar(cod.pc_id)}</button>
+    </div>
+  </div>`;
+}
+
+function htmlSeccionEstaciones(e: EstadoReal, esAdmin: boolean, cod: CodigoEnrolamientoResp | null): string {
+  const pcs = e.estado?.pcs ?? [];
+  const opciones = pcs.length
+    ? `<select data-campo="cod_pc" ${esAdmin ? "" : "disabled"}>${pcs.map((p) => `<option value="${escapar(p.id)}">${escapar(p.id)} · ${escapar(p.nombre)}</option>`).join("")}</select>`
+    : `<input type="text" data-campo="cod_pc" placeholder="PC-01" spellcheck="false" ${esAdmin ? "" : "disabled"} />`;
+  return `
+    <section class="panel" id="panel-estaciones">
+      <h2>${icono("escudo", 16)} Estaciones e instalación del agente</h2>
+      <p class="desc">El instalador <b>NicePanel-Agent-Setup.exe</b> ya no pide contraseñas de administrador. Genera aquí un <b>código de un solo uso</b> para la estación y escríbelo en el asistente. El código vence a los 15 minutos, solo sirve para esa PC y puede revocarse.</p>
+      <div class="form-grid" style="margin-top:10px">
+        <div class="campo"><label for="cod-pc">Estación a enrolar</label>${opciones}</div>
+      </div>
+      <div class="fila-botones">
+        <button class="btn btn-primario chico" data-accion="gen-codigo" ${esAdmin ? "" : "disabled"}>${icono("escudo", 13)} Generar código de instalación</button>
+      </div>
+      <div data-codigo-zona>${htmlCajaCodigo(cod)}</div>
+      <p class="desc" style="margin-top:8px">Reenrolar es seguro: la credencial anterior sigue funcionando hasta que la instalación nueva haga su primer heartbeat correcto.</p>
+    </section>`;
+}
+
 function htmlSeccionCatalogo(e: EstadoReal, esAdmin: boolean): string {
   const c = e.catalogo;
   const imp = e.catalogoImport;
@@ -99,6 +139,8 @@ function htmlSeccionCatalogo(e: EstadoReal, esAdmin: boolean): string {
 
 export function crearVistaConfigReal(e: EstadoReal): VistaReal {
   let manejadores: Array<() => void> = [];
+  /** Último código de enrolamiento generado (se muestra una sola vez). */
+  let codigoEnrol: CodigoEnrolamientoResp | null = null;
 
   function html(): string {
     const t = e.estado?.tarifa_vigente ?? null;
@@ -142,6 +184,7 @@ export function crearVistaConfigReal(e: EstadoReal): VistaReal {
       <nav class="cat-nav" aria-label="Categorías de configuración">
         <button class="cat-btn activo" type="button" data-cat-ir="cat-tarifa">${icono("dinero", 14)} Tarifa</button>
         <button class="cat-btn" type="button" data-cat-ir="cat-catalogo">${icono("lista", 14)} Catálogo XLSX</button>
+        <button class="cat-btn" type="button" data-cat-ir="cat-estaciones">${icono("escudo", 14)} Estaciones</button>
         <button class="cat-btn" type="button" data-cat-ir="cat-apariencia">${icono("monitor", 14)} Apariencia</button>
         <button class="cat-btn" type="button" data-cat-ir="cat-conexion">${icono("wifi", 14)} Conexión y respaldo</button>
       </nav>
@@ -150,6 +193,8 @@ export function crearVistaConfigReal(e: EstadoReal): VistaReal {
         <div class="cat-seccion" id="cat-tarifa">${tarifaBlock}</div>
 
         <div class="cat-seccion" id="cat-catalogo">${htmlSeccionCatalogo(e, esAdmin)}</div>
+
+        <div class="cat-seccion" id="cat-estaciones">${htmlSeccionEstaciones(e, esAdmin, codigoEnrol)}</div>
 
         <div class="cat-seccion" id="cat-apariencia">${htmlSeccionTema("tema-real")}</div>
 
@@ -203,6 +248,48 @@ export function crearVistaConfigReal(e: EstadoReal): VistaReal {
       const el = (ev.target as HTMLElement).closest("[data-accion]") as HTMLElement | null;
       if (!el) return;
       const accion = el.dataset.accion;
+      const pintarCodigo = () => {
+        const zona = raiz.querySelector<HTMLElement>("[data-codigo-zona]");
+        if (zona) zona.innerHTML = htmlCajaCodigo(codigoEnrol);
+      };
+      if (accion === "gen-codigo") {
+        const pcId = (raiz.querySelector<HTMLInputElement | HTMLSelectElement>('[data-campo="cod_pc"]')?.value ?? "").trim();
+        if (!pcId) {
+          toast("Indica la estación (p. ej. PC-01)", "info");
+          return;
+        }
+        if (!e.token) {
+          toast("Inicia sesión como administrador para generar códigos", "info");
+          return;
+        }
+        try {
+          codigoEnrol = await panelCodigoEnrolamiento(e.cfg, e.token, pcId);
+          pintarCodigo();
+          toast(`Código generado para ${codigoEnrol.pc_id} · vence en ${Math.round(codigoEnrol.expira_en_seg / 60)} min`);
+        } catch (err) {
+          toast(String(err), "info");
+        }
+        return;
+      }
+      if (accion === "rev-codigo") {
+        if (!e.token || !codigoEnrol) return;
+        try {
+          const r = await panelRevocarCodigoEnrolamiento(e.cfg, e.token, codigoEnrol.pc_id);
+          codigoEnrol = null;
+          pintarCodigo();
+          toast(r.revocados > 0 ? "Código revocado" : "No había códigos activos", "info");
+        } catch (err) {
+          toast(String(err), "info");
+        }
+        return;
+      }
+      if (accion === "copiar-codigo") {
+        if (codigoEnrol) {
+          void navigator.clipboard?.writeText(codigoEnrol.codigo);
+          toast("Código copiado");
+        }
+        return;
+      }
       if (accion === "aplicar-tarifa-real") {
         const val = (c: string, def: number) => {
           const i = raiz.querySelector<HTMLInputElement>(`[data-campo="${c}"]`);

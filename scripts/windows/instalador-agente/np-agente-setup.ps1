@@ -1,13 +1,14 @@
 ﻿# np-agente-setup.ps1 — Helper del instalador NSIS de NicePanelAgent (fase 10).
 #
-# No contiene contraseñas ni tokens: las credenciales de administrador las
-# escribe el operador en el asistente (o las pasa por parámetros) y el token
-# del agente se genera en el momento mediante enrolamiento autorizado.
+# Fase 11: NO recibe contraseñas de administrador. El enrolamiento usa un
+# código de un solo uso, con caducidad y revocable, generado en el panel
+# (Configuración → Estaciones). El código llega por -CodigoArchivo (archivo
+# temporal que se borra al leerlo) y no se registra en logs ni en la salida.
 #
 # Modos:
 #   huella  - consulta la huella SHA-256 del certificado TLS del servidor.
-#   probar  - verifica (con huella fijada) login admin, servidor y usuario local.
-#   enrolar - prueba + enrola la PC + escribe el agente.json en -SalidaConfig.
+#   probar  - verifica (con huella fijada) el código y el usuario local.
+#   enrolar - prueba + enrola la PC (token pendiente) + escribe agente.json.
 #
 # Salida para NSIS en -SalidaDir:
 #   resultado.ok   ("1" o "0", ASCII)
@@ -22,8 +23,7 @@ param(
   [string]$Puerto = "8787",
   [string]$Huella = "",
   [string]$PcId = "",
-  [string]$UsuarioAdmin = "admin",
-  [string]$ClaveAdmin = "",
+  [string]$CodigoArchivo = "",
   [string]$UsuarioPuesto = "Cyber",
   [string]$SalidaDir = $env:TEMP,
   [string]$SalidaConfig = ""
@@ -150,8 +150,20 @@ $ServidorHost = $ServidorHost.Trim()
 $Puerto = "$Puerto".Trim()
 $Huella = $Huella.Trim().ToLower()
 $PcId = $PcId.Trim()
-$UsuarioAdmin = $UsuarioAdmin.Trim()
 $UsuarioPuesto = $UsuarioPuesto.Trim()
+
+# Código de enrolamiento: solo por archivo temporal; se lee y se borra ya.
+$Codigo = ""
+if (-not [string]::IsNullOrWhiteSpace($CodigoArchivo)) {
+  try {
+    $Codigo = [IO.File]::ReadAllText($CodigoArchivo)
+  } catch {
+    Escribir-Resultado $false "No se pudo leer el código de enrolamiento."
+  } finally {
+    try { Remove-Item -LiteralPath $CodigoArchivo -Force -ErrorAction SilentlyContinue } catch { }
+  }
+}
+$Codigo = ($Codigo -replace '\s', '')
 
 if ([string]::IsNullOrWhiteSpace($ServidorHost)) {
   Escribir-Resultado $false "Indique la IP o el nombre del servidor del panel."
@@ -183,11 +195,8 @@ if ($PcId -notmatch '^[A-Za-z0-9][A-Za-z0-9_-]{1,23}$') {
 if ($Huella -notmatch '^[0-9a-f]{64}$') {
   Escribir-Resultado $false "La huella TLS debe tener 64 caracteres hexadecimales. Pulse «Obtener huella TLS del servidor»."
 }
-if ([string]::IsNullOrWhiteSpace($UsuarioAdmin)) {
-  Escribir-Resultado $false "Escriba el usuario administrador del panel."
-}
-if ([string]::IsNullOrEmpty($ClaveAdmin)) {
-  Escribir-Resultado $false "Escriba la contraseña del administrador del panel."
+if ($Codigo -notmatch '^[A-Za-z0-9]{4}-?[A-Za-z0-9]{4}$') {
+  Escribir-Resultado $false "Escriba el código de enrolamiento de 8 caracteres (formato XXXX-XXXX) generado en el panel: Configuración → Estaciones → Generar código de instalación."
 }
 if ([string]::IsNullOrWhiteSpace($UsuarioPuesto)) {
   Escribir-Resultado $false "Escriba el usuario estándar de Windows que usará el puesto (por ejemplo Cyber)."
@@ -206,54 +215,56 @@ if (-not $existeUsuario) {
 $script:npHuella = $Huella
 $base = "https://" + $ServidorHost + ":" + $Puerto
 
+# 1) Verifica el código de enrolamiento SIN consumirlo (huella TLS fijada).
 try {
-  # 1) login de administrador en el panel
-  $login = Invoke-Api -Metodo Post -Url "$base/api/v1/auth/login" -Cuerpo @{ usuario = $UsuarioAdmin; password = $ClaveAdmin }
-  if (-not $login -or -not $login.token) {
-    Escribir-Resultado $false "El servidor no devolvió un token de sesión. ¿Es este el puerto del panel?"
+  $chk = Invoke-Api -Metodo Post -Url "$base/api/v1/agente/verificar-codigo" -Cuerpo @{ pc_id = $PcId; codigo = $Codigo }
+} catch {
+  $e = $_.Exception
+  if ($e -is [System.Management.Automation.MethodInvocationException] -and $e.InnerException) { $e = $e.InnerException }
+  $code = 0
+  try { if ($e.Response) { $code = [int]$e.Response.StatusCode } } catch { }
+  if ($code -eq 429) {
+    Escribir-Resultado $false "Demasiados intentos de enrolamiento desde este equipo. Espere unos minutos e intente con un código nuevo."
   }
-  $token = [string]$login.token
+  if ($code -eq 404) {
+    Escribir-Resultado $false "El servidor respondió, pero no es la API de Nice Panel Control (HTTP 404). Verifique el puerto."
+  }
+  if ($code -ne 0) {
+    Escribir-Resultado $false "El servidor respondió con error HTTP $code al verificar el código."
+  }
+  Escribir-Resultado $false (Clasificar-ErrorRed $e $ServidorHost $Puerto)
+}
+if (-not $chk) {
+  Escribir-Resultado $false "El servidor no respondió a la verificación del código de enrolamiento."
+}
+if (-not $chk.valido) {
+  $det = [string]$chk.detalle
+  if ([string]::IsNullOrWhiteSpace($det)) { $det = "El código de enrolamiento no es válido." }
+  Escribir-Resultado $false ("Código de enrolamiento no válido: " + $det + " Genere uno nuevo en el panel (Configuración → Estaciones).")
+}
 
-  # 2) estado del panel (verifica autorización y salud de la API)
-  $estado = Invoke-Api -Metodo Get -Url "$base/api/v1/estado" -Token $token
+if ($Modo -eq "probar") {
+  Escribir-Resultado $true ("Conexión verificada: huella TLS correcta y código de enrolamiento válido para la estación $PcId. Al continuar se instalará el servicio para el usuario $UsuarioPuesto.")
+}
+
+# 2) Enrolar la estación: el servidor emite un token PENDIENTE (la credencial
+#    anterior sigue válida hasta que este agente haga su primer heartbeat).
+try {
+  $enr = Invoke-Api -Metodo Post -Url "$base/api/v1/agente/enrolar" -Cuerpo @{ pc_id = $PcId; codigo = $Codigo }
 } catch {
   $e = $_.Exception
   if ($e -is [System.Management.Automation.MethodInvocationException] -and $e.InnerException) { $e = $e.InnerException }
   $code = 0
   try { if ($e.Response) { $code = [int]$e.Response.StatusCode } } catch { }
   if ($code -eq 401 -or $code -eq 403) {
-    Escribir-Resultado $false "El panel rechazó las credenciales de administrador (usuario o contraseña incorrectos, o la cuenta no es administradora)."
+    Escribir-Resultado $false "El código de enrolamiento no es válido, venció, fue revocado o ya se usó. Genere uno nuevo en el panel (Configuración → Estaciones)."
   }
-  if ($code -eq 404) {
-    Escribir-Resultado $false "El servidor respondió, pero no es la API de Nice Panel Control (HTTP 404). Verifique el puerto."
+  if ($code -eq 409) {
+    Escribir-Resultado $false "El código de enrolamiento ya fue utilizado (otra caja o reintento). Genere uno nuevo en el panel."
   }
-  if ($code -ne 0) {
-    Escribir-Resultado $false "El servidor respondió con error HTTP $code."
+  if ($code -eq 429) {
+    Escribir-Resultado $false "Demasiados intentos de enrolamiento desde este equipo. Espere unos minutos e intente con un código nuevo."
   }
-  Escribir-Resultado $false (Clasificar-ErrorRed $e $ServidorHost $Puerto)
-}
-
-if ($Modo -eq "probar") {
-  if ($estado -and $estado.pcs) {
-    $enc = @($estado.pcs | Where-Object { $_.id -eq $PcId })
-    if ($enc.Count -gt 0) {
-      $e = [string]$enc[0].estado
-      Escribir-Resultado $true ("Conexión verificada: huella TLS correcta, usuario administrador aceptado. La estación " + $PcId + " ya existe en el panel (estado: " + $e + "); al instalar se re-enrolará con un token nuevo. Usuario del puesto: " + $UsuarioPuesto + ".")
-    }
-  }
-  Escribir-Resultado $true ("Conexión verificada: huella TLS correcta y usuario administrador aceptado. Al continuar se enrolará la estación " + $PcId + " y se instalará el servicio para el usuario " + $UsuarioPuesto + ".")
-}
-
-# 3) Enrolar la estación (token en claro una sola vez) y escribir agente.json.
-try {
-  $enr = Invoke-Api -Metodo Post -Url "$base/api/v1/agente/enrolar" -Token $token -Cuerpo @{ pc_id = $PcId }
-} catch {
-  $e = $_.Exception
-  if ($e -is [System.Management.Automation.MethodInvocationException] -and $e.InnerException) { $e = $e.InnerException }
-  $code = 0
-  try { if ($e.Response) { $code = [int]$e.Response.StatusCode } } catch { }
-  if ($code -eq 401 -or $code -eq 403) { Escribir-Resultado $false "El usuario no tiene permisos de administrador para enrolar estaciones." }
-  if ($code -eq 404) { Escribir-Resultado $false "La estación $PcId no existe en el panel. Créela primero o use PC-01, PC-02, PC-03 o PC-04." }
   Escribir-Resultado $false "No se pudo enrolar la estación $PcId. Revise que el servidor esté sano e intente de nuevo."
 }
 if (-not $enr -or -not $enr.token) {
@@ -269,6 +280,7 @@ $cfg = [ordered]@{
   token           = [string]$enr.token
   huella_cert     = $Huella
   ui_sid          = $null
+  ui_usuario      = $UsuarioPuesto
   intervalo_seg   = 10
   backoff_max_seg = 60
   dev_insecure    = $false

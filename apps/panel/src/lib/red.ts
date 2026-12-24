@@ -26,7 +26,7 @@ export interface SesionResumen {
   interrumpida: boolean;
 }
 
-export type EstadoPc = "disponible" | "en_uso" | "desconectada" | "interrumpida";
+export type EstadoPc = "disponible" | "en_uso" | "desconectada" | "interrumpida" | "sin_interfaz";
 
 export interface PcServidor {
   id: string;
@@ -34,6 +34,10 @@ export interface PcServidor {
   estado: EstadoPc;
   ultimo_latido: string | null;
   sesion_activa: SesionResumen | null;
+  /** Fase 11: disponibilidad real reportada y validada por el servidor. */
+  servicio_conectado: boolean;
+  usuario_interactivo: boolean;
+  interfaz_lista: boolean;
 }
 
 export interface EstadoResp {
@@ -98,8 +102,9 @@ export interface Consumo {
   codigo?: string | null;
   nombre: string;
   cantidad: number;
-  precio_unitario_ves: number;
-  importe_ves: number;
+  /** Precio unitario en céntimos (entero exacto). */
+  precio_unitario_centavos: number;
+  importe_centavos: number;
   estado: EstadoConsumo;
   pagado_en: string | null;
   pagado_por: string | null;
@@ -127,7 +132,8 @@ export interface CambioConsumo {
 export interface PagoSesion {
   id: string;
   sesion_id: string;
-  importe_ves: number;
+  /** Importe en céntimos. */
+  importe_centavos: number;
   referencia: string | null;
   registrado_por: string;
   registrado_en: string;
@@ -142,11 +148,11 @@ export interface CuentaSesion {
   duracion_acreditada_seg: number;
   importe_tiempo_ves: number;
   consumos: Consumo[];
-  subtotal_productos_ves: number;
-  total_ves: number;
-  pagado_ves: number;
+  subtotal_productos_centavos: number;
+  total_centavos: number;
+  pagado_centavos: number;
   pagos: PagoSesion[];
-  saldo_pendiente_ves: number;
+  saldo_pendiente_centavos: number;
   productos_vigentes: number;
   resumen: string;
 }
@@ -164,10 +170,10 @@ export interface CuentaHistorial {
   fin: string | null;
   duracion_acreditada_seg: number;
   importe_tiempo_ves: number;
-  subtotal_productos_ves: number;
-  total_ves: number;
-  pagado_ves: number;
-  saldo_pendiente_ves: number;
+  subtotal_productos_centavos: number;
+  total_centavos: number;
+  pagado_centavos: number;
+  saldo_pendiente_centavos: number;
   productos_vigentes: number;
   estado_sesion: SesionHistorial["estado"];
 }
@@ -177,7 +183,8 @@ export interface CuentaHistorial {
 export interface CatalogoProducto {
   codigo: string;
   descripcion: string;
-  precio_ves: number;
+  /** Precio en céntimos (entero exacto). */
+  precio_centavos: number;
 }
 
 export interface CatalogoColumnas {
@@ -274,7 +281,7 @@ export const panelConsumoAgregar = (
   sesionId: string,
   nombre: string,
   cantidad: number,
-  precioUnitarioVes: number,
+  precioUnitarioCentavos: number,
   idempotencyKey: string,
 ) =>
   invocar<CuentaResp>("panel_consumo_agregar", {
@@ -283,7 +290,7 @@ export const panelConsumoAgregar = (
     sesionId,
     nombre,
     cantidad,
-    precioUnitarioVes,
+    precioUnitarioCentavos,
     idempotencyKey,
   });
 export const panelConsumoCorregir = (
@@ -291,7 +298,7 @@ export const panelConsumoCorregir = (
   token: string,
   consumoId: string,
   cantidad: number,
-  precioUnitarioVes: number,
+  precioUnitarioCentavos: number,
   motivo: string | null,
 ) =>
   invocar<CuentaResp>("panel_consumo_corregir", {
@@ -299,7 +306,7 @@ export const panelConsumoCorregir = (
     token,
     consumoId,
     cantidad,
-    precioUnitarioVes,
+    precioUnitarioCentavos,
     motivo,
   });
 export const panelConsumoAnular = (cfg: ConfigPanel, token: string, consumoId: string, motivo: string) =>
@@ -312,7 +319,7 @@ export const panelCuentaPago = (
   cfg: ConfigPanel,
   token: string,
   sesionId: string,
-  importeVes: number,
+  importeCentavos: number,
   referencia: string | null,
   idempotencyKey: string,
 ) =>
@@ -320,7 +327,7 @@ export const panelCuentaPago = (
     cfg,
     token,
     sesionId,
-    importeVes,
+    importeCentavos,
     referencia,
     idempotencyKey,
   });
@@ -347,3 +354,18 @@ export const panelCatalogoBuscar = (cfg: ConfigPanel, token: string, consulta: s
   invocar<CatalogoProducto[]>("panel_catalogo_buscar", { cfg, token, consulta, limite });
 export const panelEscanear = (cfg: ConfigPanel, token: string, sesionId: string, codigo: string, idempotencyKey: string) =>
   invocar<EscanearResp>("panel_escanear", { cfg, token, sesionId, codigo, idempotencyKey });
+
+export interface CodigoEnrolamientoResp {
+  pc_id: string;
+  codigo: string;
+  expira_en: string;
+  expira_en_seg: number;
+}
+
+/** Fase 11: genera un código de enrolamiento de un solo uso para una PC. */
+export const panelCodigoEnrolamiento = (cfg: ConfigPanel, token: string, pcId: string, validezMin: number | null = null) =>
+  invocar<CodigoEnrolamientoResp>("panel_codigo_enrolamiento", { cfg, token, pcId, validezMin });
+
+/** Revoca los códigos de enrolamiento sin usar de una PC. */
+export const panelRevocarCodigoEnrolamiento = (cfg: ConfigPanel, token: string, pcId: string) =>
+  invocar<{ ok: boolean; revocados: number }>("panel_revocar_codigo_enrolamiento", { cfg, token, pcId });

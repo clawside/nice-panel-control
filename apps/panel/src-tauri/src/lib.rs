@@ -125,10 +125,10 @@ async fn panel_consumo_agregar(
     sesion_id: String,
     nombre: String,
     cantidad: u32,
-    precio_unitario_ves: u32,
+    precio_unitario_centavos: u32,
     idempotency_key: String,
 ) -> Result<ciber_protocolo::CuentaResp, String> {
-    cliente::agregar_consumo(&cfg, &token, &sesion_id, &nombre, cantidad, precio_unitario_ves, &idempotency_key).await
+    cliente::agregar_consumo(&cfg, &token, &sesion_id, &nombre, cantidad, precio_unitario_centavos, &idempotency_key).await
 }
 
 #[tauri::command]
@@ -137,10 +137,10 @@ async fn panel_consumo_corregir(
     token: String,
     consumo_id: String,
     cantidad: u32,
-    precio_unitario_ves: u32,
+    precio_unitario_centavos: u32,
     motivo: Option<String>,
 ) -> Result<ciber_protocolo::CuentaResp, String> {
-    cliente::corregir_consumo(&cfg, &token, &consumo_id, cantidad, precio_unitario_ves, motivo.as_deref()).await
+    cliente::corregir_consumo(&cfg, &token, &consumo_id, cantidad, precio_unitario_centavos, motivo.as_deref()).await
 }
 
 #[tauri::command]
@@ -163,11 +163,30 @@ async fn panel_cuenta_pago(
     cfg: ConfigPanel,
     token: String,
     sesion_id: String,
-    importe_ves: u32,
+    importe_centavos: u32,
     referencia: Option<String>,
     idempotency_key: String,
 ) -> Result<ciber_protocolo::CuentaResp, String> {
-    cliente::registrar_pago(&cfg, &token, &sesion_id, importe_ves, referencia.as_deref(), &idempotency_key).await
+    cliente::registrar_pago(&cfg, &token, &sesion_id, importe_centavos, referencia.as_deref(), &idempotency_key).await
+}
+
+#[tauri::command]
+async fn panel_codigo_enrolamiento(
+    cfg: ConfigPanel,
+    token: String,
+    pc_id: String,
+    validez_min: Option<u32>,
+) -> Result<ciber_protocolo::CodigoEnrolamientoResp, String> {
+    cliente::crear_codigo_enrolamiento(&cfg, &token, &pc_id, validez_min).await
+}
+
+#[tauri::command]
+async fn panel_revocar_codigo_enrolamiento(
+    cfg: ConfigPanel,
+    token: String,
+    pc_id: String,
+) -> Result<serde_json::Value, String> {
+    cliente::revocar_codigos_enrolamiento(&cfg, &token, &pc_id).await
 }
 
 #[tauri::command]
@@ -256,6 +275,8 @@ pub fn run() {
             panel_consumo_marcar_pagado,
             panel_consumo_revertir_pago,
             panel_cuenta_pago,
+            panel_codigo_enrolamiento,
+            panel_revocar_codigo_enrolamiento,
             panel_cuentas_pendientes,
             panel_catalogo_estado,
             panel_catalogo_configurar,

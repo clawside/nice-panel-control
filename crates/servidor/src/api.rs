@@ -1163,6 +1163,14 @@ fn archivo_catalogo(conn: &Connection) -> Option<ciber_protocolo::ArchivoCatalog
 }
 
 /// Configura ruta/mapeo del catálogo y, si se pide, importa de una vez.
+enum CatApiOut {
+    Estado(CatalogoEstado),
+    Imp(CatalogoImportacion),
+}
+
+/// Configura ruta/mapeo y, si `importar`, ejecuta la importación del Excel en
+/// un hilo bloqueante (`spawn_blocking`) para no ocupar los workers async del
+/// servidor (los heartbeats siguen atendiendo mientras se procesa el archivo).
 async fn catalogo_configurar(
     State(state): State<SharedState>,
     headers: HeaderMap,
@@ -1172,35 +1180,42 @@ async fn catalogo_configurar(
         Ok(x) => x,
         Err(e) => return respuesta_error(e),
     };
-    let conn = match state.db.lock() {
-        Ok(c) => c,
-        Err(_) => return respuesta_error(Error::Base("mutex".into())),
-    };
     let ruta = req.ruta.as_deref().map(|r| sanitizar(r.trim(), 260));
-    if let Err(e) = crate::catalogo::configurar_catalogo(&conn, ruta.as_deref(), req.mapeo, &usuario) {
-        return respuesta_error(e);
-    }
-    if !req.importar {
-        return match crate::catalogo::estado_catalogo(&conn) {
-            Ok(mut e) => {
-                e.archivo = archivo_catalogo(&conn);
-                Json(e).into_response()
-            }
-            Err(e) => respuesta_error(e),
-        };
-    }
-    let ruta_path = ruta.as_deref().filter(|r| !r.is_empty()).map(std::path::PathBuf::from);
-    let r = crate::catalogo::actualizar_catalogo(&conn, ruta_path.as_deref(), req.mapeo, &usuario, req.forzar);
-    match crate::catalogo::estado_catalogo(&conn) {
-        Ok(mut estado) => {
-            estado.archivo = archivo_catalogo(&conn);
-            Json(importacion_a_dto(r, estado)).into_response()
+    let mapeo = req.mapeo;
+    let importar = req.importar;
+    let forzar = req.forzar;
+    let st = state.clone();
+    let tarea = tokio::task::spawn_blocking(move || -> std::result::Result<CatApiOut, Error> {
+        let conn = st
+            .db
+            .lock()
+            .map_err(|_| Error::Base("mutex".into()))?;
+        crate::catalogo::configurar_catalogo(&conn, ruta.as_deref(), mapeo, &usuario)?;
+        if !importar {
+            let mut e = crate::catalogo::estado_catalogo(&conn)?;
+            e.archivo = archivo_catalogo(&conn);
+            return Ok(CatApiOut::Estado(e));
         }
-        Err(e) => respuesta_error(e),
+        let ruta_path = ruta
+            .as_deref()
+            .filter(|r| !r.is_empty())
+            .map(std::path::PathBuf::from);
+        let r = crate::catalogo::actualizar_catalogo(&conn, ruta_path.as_deref(), mapeo, &usuario, forzar);
+        let mut estado = crate::catalogo::estado_catalogo(&conn)?;
+        estado.archivo = archivo_catalogo(&conn);
+        Ok(CatApiOut::Imp(importacion_a_dto(r, estado)))
+    })
+    .await;
+    match tarea {
+        Ok(Ok(CatApiOut::Estado(e))) => Json(e).into_response(),
+        Ok(Ok(CatApiOut::Imp(imp))) => Json(imp).into_response(),
+        Ok(Err(e)) => respuesta_error(e),
+        Err(e) => respuesta_error(Error::Base(format!("la importación del catálogo se interrumpió: {e}"))),
     }
 }
 
-/// «Actualizar catálogo» manual.
+/// «Actualizar catálogo» manual (procesado en hilo bloqueante, sin bloquear
+/// los workers async del servidor).
 async fn catalogo_actualizar(
     State(state): State<SharedState>,
     headers: HeaderMap,
@@ -1211,17 +1226,22 @@ async fn catalogo_actualizar(
         Err(e) => return respuesta_error(e),
     };
     let forzar = matches!(q.forzar.as_deref(), Some("1") | Some("true") | Some("si"));
-    let conn = match state.db.lock() {
-        Ok(c) => c,
-        Err(_) => return respuesta_error(Error::Base("mutex".into())),
-    };
-    let r = crate::catalogo::actualizar_catalogo(&conn, None, None, &usuario, forzar);
-    match crate::catalogo::estado_catalogo(&conn) {
-        Ok(mut estado) => {
-            estado.archivo = archivo_catalogo(&conn);
-            Json(importacion_a_dto(r, estado)).into_response()
-        }
-        Err(e) => respuesta_error(e),
+    let st = state.clone();
+    let tarea = tokio::task::spawn_blocking(move || -> std::result::Result<CatalogoImportacion, Error> {
+        let conn = st
+            .db
+            .lock()
+            .map_err(|_| Error::Base("mutex".into()))?;
+        let r = crate::catalogo::actualizar_catalogo(&conn, None, None, &usuario, forzar);
+        let mut estado = crate::catalogo::estado_catalogo(&conn)?;
+        estado.archivo = archivo_catalogo(&conn);
+        Ok(importacion_a_dto(r, estado))
+    })
+    .await;
+    match tarea {
+        Ok(Ok(imp)) => Json(imp).into_response(),
+        Ok(Err(e)) => respuesta_error(e),
+        Err(e) => respuesta_error(Error::Base(format!("la importación del catálogo se interrumpió: {e}"))),
     }
 }
 

@@ -7,7 +7,8 @@
 
 use ciber_protocolo::{
     AgregarConsumoReq, CambiarTarifaReq, CambioConsumo, CatalogoColumnas, CatalogoEstado,
-    CatalogoImportacion, CatalogoProducto, ConfigCatalogoReq, CorregirConsumoReq, CuentaHistorial,
+    CatalogoImportacion, CatalogoProducto, CodigoEnrolamientoResp, ConfigCatalogoReq,
+    CorregirConsumoReq, CuentaHistorial,
     CuentaResp, CuentaSesion, EscanearReq, EscanearResp, EstadoResp, FinalizarSesionReq,
     FinalizarSesionResp, IniciarSesionReq, IniciarSesionResp, LoginReq, LoginResp, MarcarPagadoReq,
     RegistrarPagoReq, RevertirPagoReq, SaludResp, SesionHistorial, TarifaDto,
@@ -329,7 +330,7 @@ pub async fn agregar_consumo(
     sesion_id: &str,
     nombre: &str,
     cantidad: u32,
-    precio_unitario_ves: u32,
+    precio_unitario_centavos: u32,
     idempotency_key: &str,
 ) -> Result<CuentaResp, String> {
     let cli = construir_cliente(cfg)?;
@@ -341,7 +342,7 @@ pub async fn agregar_consumo(
             sesion_id: sesion_id.to_string(),
             nombre: nombre.to_string(),
             cantidad,
-            precio_unitario_ves,
+            precio_unitario_centavos,
             idempotency_key: idempotency_key.to_string(),
         },
     )
@@ -354,7 +355,7 @@ pub async fn corregir_consumo(
     token: &str,
     consumo_id: &str,
     cantidad: u32,
-    precio_unitario_ves: u32,
+    precio_unitario_centavos: u32,
     motivo: Option<&str>,
 ) -> Result<CuentaResp, String> {
     let cli = construir_cliente(cfg)?;
@@ -365,7 +366,7 @@ pub async fn corregir_consumo(
         &CorregirConsumoReq {
             consumo_id: consumo_id.to_string(),
             cantidad,
-            precio_unitario_ves,
+            precio_unitario_centavos,
             motivo: motivo.map(|s| s.to_string()),
         },
     )
@@ -437,7 +438,7 @@ pub async fn registrar_pago(
     cfg: &ConfigPanel,
     token: &str,
     sesion_id: &str,
-    importe_ves: u32,
+    importe_centavos: u32,
     referencia: Option<&str>,
     idempotency_key: &str,
 ) -> Result<CuentaResp, String> {
@@ -448,10 +449,43 @@ pub async fn registrar_pago(
         &url(cfg, &format!("/api/v1/cuentas/{}/pagos", codificar(sesion_id))),
         &RegistrarPagoReq {
             sesion_id: sesion_id.to_string(),
-            importe_ves,
+            importe_centavos,
             referencia: referencia.map(|s| s.to_string()),
             idempotency_key: idempotency_key.to_string(),
         },
+    )
+    .await
+}
+
+/// Genera un código de enrolamiento de un solo uso para una estación (admin).
+pub async fn crear_codigo_enrolamiento(
+    cfg: &ConfigPanel,
+    token: &str,
+    pc_id: &str,
+    validez_min: Option<u32>,
+) -> Result<CodigoEnrolamientoResp, String> {
+    let cli = construir_cliente(cfg)?;
+    post_json(
+        &cli,
+        Some(token),
+        &url(cfg, "/api/v1/agente/codigos"),
+        &serde_json::json!({ "pc_id": pc_id, "validez_min": validez_min }),
+    )
+    .await
+}
+
+/// Revoca los códigos de enrolamiento sin usar de una estación (admin).
+pub async fn revocar_codigos_enrolamiento(
+    cfg: &ConfigPanel,
+    token: &str,
+    pc_id: &str,
+) -> Result<serde_json::Value, String> {
+    let cli = construir_cliente(cfg)?;
+    post_json(
+        &cli,
+        Some(token),
+        &url(cfg, "/api/v1/agente/codigos/revocar"),
+        &serde_json::json!({ "pc_id": pc_id }),
     )
     .await
 }

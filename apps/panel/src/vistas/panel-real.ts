@@ -22,7 +22,7 @@ import {
   salir,
 } from "../lib/real";
 import { htmlPanelCuenta, montarPanelCuenta } from "./cuenta-panel";
-import { formatearCronometro, formatearBs } from "../lib/tarifa";
+import { formatearCronometro, formatearBs, formatearCentavos } from "../lib/tarifa";
 import { icono } from "../lib/iconos";
 import { escapar, toast } from "../lib/avisos";
 import { cargarLogo, MARCA_APP } from "../lib/marca";
@@ -33,12 +33,14 @@ const ETIQUETA: Record<string, string> = {
   en_uso: "En uso",
   desconectada: "Desconectada",
   interrumpida: "Interrumpida",
+  sin_interfaz: "Sin interfaz",
 };
 const ICO_ESTADA: Record<string, "check" | "reloj" | "wifi-off" | "alerta"> = {
   disponible: "check",
   en_uso: "reloj",
   desconectada: "wifi-off",
   interrumpida: "alerta",
+  sin_interfaz: "alerta",
 };
 
 export interface VistaReal {
@@ -148,7 +150,11 @@ function tarjetaPc(
         ? "Sesión interrumpida · pendiente de reconciliar por el operador"
         : est === "disponible"
           ? "Sin sesión · lista para usar"
-          : "Sin señal del agente (no disponible)";
+          : est === "sin_interfaz"
+            ? (pc.usuario_interactivo
+                ? "Servicio conectado · interfaz de puesto no confirmada (no disponible)"
+                : "Servicio conectado · usuario sin sesión interactiva (no disponible)")
+            : "Sin señal del agente (no disponible)";
 
   return `
     <article class="pc-demo" data-pc="${escapar(pc.id)}" data-estado="${est}" role="group" aria-label="Estación ${escapar(pc.nombre)} · ${ETIQUETA[est]}">
@@ -194,10 +200,10 @@ function tarjetaPc(
           ? (() => {
               const ct = e.cuentasPorSesion[sesion.id];
               if (!ct) return "";
-              const saldoTxt = ct.saldo_pendiente_ves > 0 ? `Saldo ${formatearBs(ct.saldo_pendiente_ves)}` : "Saldada";
-              return `<div class="consumo-indicador ${ct.saldo_pendiente_ves > 0 ? "pendiente" : "saldada"}" data-consumo-indicador="${escapar(pc.id)}" title="Resumen de la cuenta de consumo de esta sesión">
+              const saldoTxt = ct.saldo_pendiente_centavos > 0 ? `Saldo ${formatearCentavos(ct.saldo_pendiente_centavos)}` : "Saldada";
+              return `<div class="consumo-indicador ${ct.saldo_pendiente_centavos > 0 ? "pendiente" : "saldada"}" data-consumo-indicador="${escapar(pc.id)}" title="Resumen de la cuenta de consumo de esta sesión">
                 <span class="ci-item">${icono("lista", 12)} ${escapar(ct.resumen)}</span>
-                <span class="ci-saldo">${icono(ct.saldo_pendiente_ves > 0 ? "dinero" : "check", 12)} ${escapar(saldoTxt)}</span>
+                <span class="ci-saldo">${icono(ct.saldo_pendiente_centavos > 0 ? "dinero" : "check", 12)} ${escapar(saldoTxt)}</span>
               </div>`;
             })()
           : ""
@@ -246,6 +252,7 @@ export function crearVistaPanelReal(e: EstadoReal, confirmando: string | null): 
     const libres = pcs.filter((p) => p.estado === "disponible").length;
     const ocupadas = pcs.filter((p) => p.estado === "en_uso").length;
     const desconectadas = pcs.filter((p) => p.estado === "desconectada").length;
+    const sinInterfaz = pcs.filter((p) => p.estado === "sin_interfaz").length;
     const interrumpidas = pcs.filter((p) => p.estado === "interrumpida").length;
     const totalEnCurso = pcs.reduce((a, p) => a + (p.sesion_activa?.importe_ves ?? 0), 0);
     const tarifa = estado.tarifa_vigente;
@@ -278,10 +285,10 @@ export function crearVistaPanelReal(e: EstadoReal, confirmando: string | null): 
                 return `<div class="modal-resumen modal-desglose">
                   <span>Tiempo de uso</span><span class="der">${formatearCronometro(ct.duracion_acreditada_seg * 1000)}</span>
                   <span>Importe del cyber</span><span class="der">${formatearBs(ct.importe_tiempo_ves)}</span>
-                  <span>Productos vigentes (${ct.productos_vigentes})</span><span class="der">${formatearBs(ct.subtotal_productos_ves)}</span>
-                  <span class="total-fila">Total</span><span class="der total-fila">${formatearBs(ct.total_ves)}</span>
-                  <span>Pagado en Saint</span><span class="der">− ${formatearBs(ct.pagado_ves)}</span>
-                  <span class="saldo-fila">Saldo a cobrar (manual en Saint)</span><span class="der saldo-fila">${formatearBs(ct.saldo_pendiente_ves)}</span>
+                  <span>Productos vigentes (${ct.productos_vigentes})</span><span class="der">${formatearCentavos(ct.subtotal_productos_centavos)}</span>
+                  <span class="total-fila">Total</span><span class="der total-fila">${formatearCentavos(ct.total_centavos)}</span>
+                  <span>Pagado en Saint</span><span class="der">− ${formatearCentavos(ct.pagado_centavos)}</span>
+                  <span class="saldo-fila">Saldo a cobrar (manual en Saint)</span><span class="der saldo-fila">${formatearCentavos(ct.saldo_pendiente_centavos)}</span>
                 </div>`;
               })()
             }
@@ -468,7 +475,7 @@ export function crearVistaPanelReal(e: EstadoReal, confirmando: string | null): 
           const r = await m.escanearCodigo(codigo);
           if (!r) return;
           if (r.encontrado) {
-            toast(r.incrementado ? `+1 ${r.producto?.descripcion ?? ""}` : `Agregado: ${r.producto?.descripcion ?? ""} (${formatearBs(r.producto?.precio_ves ?? 0)})`);
+            toast(r.incrementado ? `+1 ${r.producto?.descripcion ?? ""}` : `Agregado: ${r.producto?.descripcion ?? ""} (${formatearCentavos(r.producto?.precio_centavos ?? 0)})`);
           } else {
             toast("Producto no encontrado", "info");
             // Búsqueda manual con lo escaneado como consulta.
@@ -527,7 +534,7 @@ export function crearVistaPanelReal(e: EstadoReal, confirmando: string | null): 
           if (!abierta) return;
           const m = await import("../lib/real");
           const ok = await m.registrarPagoCuenta(abierta.sesionId, importe, referencia);
-          if (ok) toast(`Pago de ${formatearBs(importe)} registrado`);
+          if (ok) toast(`Pago de ${formatearCentavos(importe)} registrado`);
           else toast("No se pudo registrar el pago (revisa el saldo pendiente)", "info");
         },
       });
