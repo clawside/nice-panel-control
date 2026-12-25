@@ -38,6 +38,7 @@ html, body { height: 100%; }
   --azul-claro: #EAF3FF;
   --azul-borde: #B8D4FF;
   --naranja: #FF7919;
+  --naranja-destacado: #B74800;
   --naranja-hover: #E86A12;
   --naranja-oscuro: #B74800;
   --naranja-claro: #FFF1E6;
@@ -160,6 +161,7 @@ html, body { height: 100%; }
   --azul-claro: #17395C;
   --azul-borde: #2E6194;
   --naranja: #FF7919;
+  --naranja-destacado: #FF7919;
   --naranja-hover: #E86A12;
   --naranja-oscuro: #FFA05C;
   --naranja-claro: #2E2A28;

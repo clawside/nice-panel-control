@@ -254,6 +254,7 @@ export function crearVistaPanelReal(e: EstadoReal, confirmando: string | null): 
     const desconectadas = pcs.filter((p) => p.estado === "desconectada").length;
     const sinInterfaz = pcs.filter((p) => p.estado === "sin_interfaz").length;
     const interrumpidas = pcs.filter((p) => p.estado === "interrumpida").length;
+    const foco = pcs.filter((p) => p.estado === "en_uso" || p.estado === "interrumpida").length === 1;
     const totalEnCurso = pcs.reduce((a, p) => a + (p.sesion_activa?.importe_ves ?? 0), 0);
     const tarifa = estado.tarifa_vigente;
 
@@ -313,7 +314,7 @@ export function crearVistaPanelReal(e: EstadoReal, confirmando: string | null): 
         <div class="tarjeta-resumen"><span class="icono-caja gris">${icono("wifi-off", 16)}</span><div class="cuerpo"><div class="rotulo">Desconectadas</div><div class="valor">${desconectadas}${interrumpidas ? ` · ${interrumpidas} interrumpida${interrumpidas === 1 ? "" : "s"}` : ""}</div><div class="detalle">${desconectadas ? "Revisa el agente de la PC" : "Todas reportan señal"}</div></div></div>
         <div class="tarjeta-resumen"><span class="icono-caja ambar">${icono("dinero", 16)}</span><div class="cuerpo"><div class="rotulo">Monto acumulado</div><div class="valor">${formatearBs(totalEnCurso)}</div><div class="detalle">En curso · según servidor</div></div></div>
       </section>
-      <section class="pc-grid" aria-label="Computadoras">
+      <section class="pc-grid${foco ? " pc-grid-foco" : ""}" aria-label="Computadoras">
         ${pcs.map((pc, i) => tarjetaPc(pc, tarifa, e, confirmando, e.cuentaAbierta?.pcId ?? null, i + 1)).join("")}
       </section>
       ${

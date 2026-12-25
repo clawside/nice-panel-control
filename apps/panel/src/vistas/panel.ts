@@ -121,6 +121,7 @@ export function crearVistaPanel(estado: EstadoApp): VistaPanel {
     const libres = e.pcs.filter((p) => p.estado === "disponible").length;
     const ocupadas = e.pcs.filter((p) => p.estado === "en_uso").length;
     const desconectadas = e.pcs.filter((p) => p.estado === "desconectada").length;
+    const foco = ocupadas === 1;
     const totalEnCurso = e.pcs.reduce((acc, p) => {
       if (p.estado !== "en_uso" || p.inicioSesion == null) return acc;
       return acc + calcularSegundos(e.tarifa, true, Math.floor(Math.max(0, ahoraSim() - p.inicioSesion) / 1000)).importe_ves;
@@ -183,7 +184,7 @@ export function crearVistaPanel(estado: EstadoApp): VistaPanel {
         </div>
       </section>
 
-      <section class="pc-grid" aria-label="Computadoras">
+      <section class="pc-grid${foco ? " pc-grid-foco" : ""}" aria-label="Computadoras">
         ${e.pcs.map((pc, i) => tarjeta(pc, e, i + 1)).join("")}
       </section>
       ${modal}
