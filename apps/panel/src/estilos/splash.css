@@ -9,25 +9,12 @@
   display: grid;
   place-items: center;
   overflow: hidden;
-  background:
-    radial-gradient(900px 480px at 18% 0%, var(--splash-luz-azul), transparent 62%),
-    radial-gradient(760px 420px at 88% 100%, var(--splash-luz-naranja), transparent 60%),
-    var(--splash-fondo);
+  background: var(--splash-fondo);
   transition: opacity 260ms ease;
 }
 .splash.saliendo { opacity: 0; pointer-events: none; }
 
-.splash-rejilla {
-  position: absolute;
-  inset: 0;
-  background-image:
-    linear-gradient(var(--borde) 1px, transparent 1px),
-    linear-gradient(90deg, var(--borde) 1px, transparent 1px);
-  background-size: 46px 46px;
-  opacity: 0.35;
-  mask-image: radial-gradient(ellipse at 50% 46%, #000 8%, transparent 72%);
-  pointer-events: none;
-}
+.splash-rejilla { display: none; }
 
 .splash-tarjeta {
   position: relative;
@@ -49,7 +36,7 @@
   position: absolute;
   inset: 0 0 auto 0;
   height: 3px;
-  background: linear-gradient(90deg, var(--azul), var(--naranja));
+  background: var(--azul);
 }
 
 /* Zona de logo: SVG (respaldo, animado con CSS) o video local de 4 s. */
@@ -62,23 +49,10 @@
   place-items: center;
   border-radius: 14px;
   overflow: hidden;
-  background:
-    radial-gradient(220px 150px at 50% 52%, rgba(22, 119, 255, 0.14), transparent 72%),
-    var(--fondo-sutil);
+  background: var(--fondo-sutil);
   border: 1px solid var(--borde);
 }
-.splash-pantalla::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  background-image:
-    linear-gradient(var(--borde) 1px, transparent 1px),
-    linear-gradient(90deg, var(--borde) 1px, transparent 1px);
-  background-size: 24px 24px;
-  opacity: 0.5;
-  mask-image: radial-gradient(ellipse at 50% 50%, #000 10%, transparent 70%);
-  pointer-events: none;
-}
+.splash-pantalla::after { display: none; }
 .splash-logo {
   position: relative;
   z-index: 1;
@@ -150,7 +124,7 @@
   height: 100%;
   width: 8%;
   border-radius: 99px;
-  background: linear-gradient(90deg, var(--azul), var(--naranja));
+  background: var(--azul);
   transition: width 240ms cubic-bezier(0.2, 0.7, 0.3, 1);
 }
 .splash-estado {
