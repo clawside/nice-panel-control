@@ -215,8 +215,16 @@ mod win {
                         ));
                     }
                     EstadoPuesto::Desbloqueado => {
-                        bloqueo.ocultar();
-                        log("estado recibido: desbloqueado -> ventana oculta");
+                        let vista = VistaPuesto {
+                            conectado: msg.conectado.unwrap_or(true),
+                            motivo: MotivoPantalla::SinSesion,
+                            estacion: msg.estacion.clone().unwrap_or_default(),
+                        };
+                        bloqueo.mostrar_publicidad(vista);
+                        log(&format!(
+                            "estado recibido: desbloqueado -> franja publicitaria (conectado={:?} estacion={:?})",
+                            msg.conectado, msg.estacion
+                        ));
                     }
                 }
                 ultimo_estado = Some(msg.estado);

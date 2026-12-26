@@ -9,6 +9,12 @@
 //! - `Finalizada` → «Tu sesión ha finalizado.» / «Gracias por visitarnos…»
 //! - `SinConexion`→ «Estamos restableciendo la conexión.» / «…asistencia…»
 //!
+//! FASE 12: mientras la sesión está activa (`Desbloqueado`) no se oculta del
+//! todo: queda una franja publicitaria estrecha pegada al borde derecho,
+//! reservando su espacio en el área de trabajo de Windows (AppBar) para no
+//! tapar ningún programa ni robar el foco. Es GDI puro, sin animación ni
+//! temporizador en ese modo, pensada para equipos de 4 GB de RAM.
+//!
 //! No muestra datos de otros clientes, saldos, IP, credenciales ni detalles
 //! internos: solo el nombre de estación (p. ej. PC-01) y el estado.
 //!
@@ -47,32 +53,64 @@ impl Default for VistaPuesto {
 pub const MENSAJE_BLOQUEO: &str =
     "Sesión bloqueada.\n\nPaga y pide en administración que inicie tu sesión.";
 
+/// Promoción que se muestra en la franja derecha mientras hay sesión activa.
+/// (Fase 12: primer ejemplo; los textos se cambian aquí sin tocar el diseño.)
+pub const PROMO_TITULO_A: &str = "PANQUE";
+pub const PROMO_TITULO_B: &str = "+ NESCAFÉ";
+pub const PROMO_PRECIO: &str = "Bs. 4.290,00";
+pub const PROMO_ETIQUETA: &str = "PROMO DEL DÍA";
+pub const PROMO_PIE: &str = "Nice Photo Store";
+
+/// Ancho de la franja publicitaria para un ancho de pantalla dado.
+/// Estrecha a propósito (entre 104 y 150 px) para no quitar espacio útil.
+pub fn ancho_publicidad(ancho_pantalla: i32) -> i32 {
+    (((ancho_pantalla.max(640) as f32) * 0.085).round() as i32).clamp(104, 150)
+}
+
+#[cfg(test)]
+mod pruebas_publicidad {
+    use super::*;
+
+    #[test]
+    fn franja_angosta_y_proporcional() {
+        assert_eq!(ancho_publicidad(1024), 104);
+        assert_eq!(ancho_publicidad(1366), 116);
+        assert_eq!(ancho_publicidad(1920), 150);
+        assert_eq!(ancho_publicidad(3840), 150);
+        assert!(ancho_publicidad(1366) * 100 / 1366 <= 9);
+    }
+}
+
 #[cfg(windows)]
 mod win {
     use super::{MotivoPantalla, VistaPuesto};
-    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU8, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread;
 
     use windows_sys::Win32::Graphics::Gdi::{
         BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateEllipticRgn,
         CreateFontW, CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse,
-        EndPaint, FillRect, GetDC, GetStockObject, InvalidateRect, ReleaseDC, RoundRect, SelectClipRgn,
-        SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
-        DEFAULT_CHARSET, DEFAULT_PITCH, DT_CALCRECT, DT_CENTER, DT_SINGLELINE, DT_VCENTER,
-        DT_WORDBREAK, FF_DONTCARE, HDC, HFONT, HPEN, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID,
-        SRCCOPY, TRANSPARENT, UpdateWindow,
+        EndPaint, FillRect, GetDC, GetStockObject, InvalidateRect, LineTo, MoveToEx, ReleaseDC,
+        RoundRect, SelectClipRgn, SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY,
+        CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CALCRECT, DT_CENTER, DT_SINGLELINE,
+        DT_VCENTER, DT_WORDBREAK, FF_DONTCARE, HDC, HFONT, HPEN, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
+        PS_SOLID, SRCCOPY, TRANSPARENT, UpdateWindow,
     };
-    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::Foundation::{HWND, RECT};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::Shell::{
+        SHAppBarMessage, APPBARDATA, ABE_RIGHT, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
-        GetMessageW, GetSystemMetrics, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage,
-        RegisterClassW, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TranslateMessage,
-        CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, MSG, SM_CXVIRTUALSCREEN,
-        SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_SHOWWINDOW, SW_SHOW,
-        WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_NCCREATE, WM_PAINT, WM_SYSCOMMAND, WM_TIMER,
-        WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+        GetMessageW, GetSystemMetrics, GetWindowLongPtrW, KillTimer, LoadCursorW, PostMessageW,
+        PostQuitMessage, RegisterClassW, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+        SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE,
+        HWND_TOPMOST, IDC_ARROW, MSG, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN,
+        SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_FRAMECHANGED,
+        SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_NCCREATE, WM_PAINT, WM_SYSCOMMAND,
+        WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     };
 
     // SetProcessDPIAware desde user32 (evita depender de la feature HiDpi).
@@ -112,6 +150,13 @@ mod win {
     });
     /// Fase de animación (incrementa cada tick del temporizador).
     static FASE: AtomicU32 = AtomicU32::new(0);
+    /// Modo de la ventana: 0 = oculta, 1 = bloqueo a pantalla completa,
+    /// 2 = franja publicitaria lateral (sesión activa).
+    static MODO: AtomicU8 = AtomicU8::new(0);
+    /// Registro activo de la ventana como AppBar (reserva el borde derecho).
+    static APPBAR: AtomicBool = AtomicBool::new(false);
+    /// Mensaje privado: aplicar el modo/geometría actual a la ventana viva.
+    const WM_APLICAR: u32 = 0x8000 + 1;
 
     /// Estado del bloqueo compartido entre el hilo del heartbeat y la ventana.
     #[derive(Default)]
@@ -138,17 +183,32 @@ mod win {
             });
         }
 
-        /// Muestra o actualiza la pantalla con el estado indicado.
+        /// Muestra o actualiza la pantalla de bloqueo con el estado indicado.
         pub fn mostrar_estado(self: &Arc<Self>, vista: VistaPuesto) {
             if let Ok(mut v) = VISTA.lock() {
                 *v = vista;
             }
+            MODO.store(1, Ordering::SeqCst);
+            self.aplicar();
+        }
+
+        /// Sesión activa: muestra la franja publicitaria del borde derecho.
+        pub fn mostrar_publicidad(self: &Arc<Self>, vista: VistaPuesto) {
+            if let Ok(mut v) = VISTA.lock() {
+                *v = vista;
+            }
+            MODO.store(2, Ordering::SeqCst);
+            self.aplicar();
+        }
+
+        /// Crea la ventana si hace falta o pide al hilo de ventana que se
+        /// reposicione/repinte en el modo actual.
+        fn aplicar(self: &Arc<Self>) {
             if self.visible.swap(true, Ordering::SeqCst) {
-                // Ya visible: solo repintar con el nuevo estado.
                 let h = self.hwnd.load(Ordering::SeqCst);
                 if h != 0 {
                     unsafe {
-                        InvalidateRect(h as _, std::ptr::null(), 0);
+                        PostMessageW(h as _, WM_APLICAR, 0, 0);
                     }
                 }
                 return;
@@ -163,6 +223,9 @@ mod win {
                             DestroyWindow(hwnd as _);
                         }
                     } else {
+                        unsafe {
+                            configurar_layout(hwnd as _);
+                        }
                         bucle_mensajes();
                         estado.hwnd.store(0, Ordering::SeqCst);
                     }
@@ -170,8 +233,9 @@ mod win {
             });
         }
 
-        /// Oculta la pantalla de bloqueo (si está abierta).
+        /// Oculta la ventana (si está abierta).
         pub fn ocultar(&self) {
+            MODO.store(0, Ordering::SeqCst);
             self.visible.store(false, Ordering::SeqCst);
             let hwnd = self.hwnd.swap(0, Ordering::SeqCst);
             if hwnd != 0 {
@@ -206,33 +270,132 @@ mod win {
             };
             RegisterClassW(&wc);
 
-            let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
-            let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
-            let ancho = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(640);
-            let alto = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(480);
-
+            // Se crea oculta y con tamaño mínimo; `configurar_layout` decide
+            // si es pantalla completa (bloqueo) o franja derecha (publicidad).
             let hwnd = CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
                 clase.as_ptr(),
                 titulo.as_ptr(),
-                WS_POPUP | WS_VISIBLE,
-                x,
-                y,
-                ancho,
-                alto,
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 hinst,
                 std::ptr::null_mut(),
             );
             if !hwnd.is_null() {
-                ShowWindow(hwnd, SW_SHOW);
-                SetTimer(hwnd, 1, 50, None);
-                SetWindowPos(hwnd, HWND_TOPMOST, x, y, ancho, alto, SWP_SHOWWINDOW);
-                SetForegroundWindow(hwnd);
-                UpdateWindow(hwnd);
+                SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    1,
+                    1,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
             }
             hwnd as isize
+        }
+    }
+
+    /// Retira el registro AppBar si estaba activo (devuelve el área de trabajo).
+    unsafe fn quitar_appbar(hwnd: HWND) {
+        if APPBAR.swap(false, Ordering::SeqCst) {
+            let mut abd: APPBARDATA = std::mem::zeroed();
+            abd.cbSize = std::mem::size_of::<APPBARDATA>() as u32;
+            abd.hWnd = hwnd;
+            SHAppBarMessage(ABM_REMOVE, &mut abd);
+        }
+    }
+
+    /// Aplica la geometría según el modo actual:
+    /// - 2 (publicidad): franja estrecha pegada al borde derecho, registrada
+    ///   como AppBar para reservar espacio y no tapar programas, sin foco.
+    /// - 1 (bloqueo): pantalla completa sobre todos los monitores, con foco.
+    unsafe fn configurar_layout(hwnd: HWND) {
+        let modo = MODO.load(Ordering::SeqCst);
+        if modo == 2 {
+            let sw = GetSystemMetrics(SM_CXSCREEN).max(640);
+            let sh = GetSystemMetrics(SM_CYSCREEN).max(480);
+            let ancho = super::ancho_publicidad(sw).min(sw / 3);
+
+            let mut abd: APPBARDATA = std::mem::zeroed();
+            abd.cbSize = std::mem::size_of::<APPBARDATA>() as u32;
+            abd.hWnd = hwnd;
+            abd.uEdge = ABE_RIGHT;
+            abd.rc = RECT {
+                left: sw - ancho,
+                top: 0,
+                right: sw,
+                bottom: sh,
+            };
+            if !APPBAR.load(Ordering::SeqCst) {
+                let mut nuevo: APPBARDATA = std::mem::zeroed();
+                nuevo.cbSize = abd.cbSize;
+                nuevo.hWnd = hwnd as _;
+                if SHAppBarMessage(ABM_NEW, &mut nuevo) != 0 {
+                    APPBAR.store(true, Ordering::SeqCst);
+                }
+            }
+            let mut rc = abd.rc;
+            if APPBAR.load(Ordering::SeqCst) {
+                SHAppBarMessage(ABM_QUERYPOS, &mut abd);
+                rc = abd.rc;
+                // Forzamos el ancho exacto de la franja tras la consulta.
+                rc.left = rc.right - ancho;
+                abd.rc = rc;
+                SHAppBarMessage(ABM_SETPOS, &mut abd);
+                rc = abd.rc;
+            }
+            if rc.right - rc.left <= 0 || rc.bottom - rc.top <= 0 {
+                rc = RECT {
+                    left: sw - ancho,
+                    top: 0,
+                    right: sw,
+                    bottom: sh,
+                };
+            }
+            // Oculta primero para soltar el foco si venía de pantalla completa.
+            ShowWindow(hwnd, SW_HIDE);
+            // No robar foco ni activarse al aparecer.
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) | (WS_EX_NOACTIVATE as isize);
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
+            // Sin animación en la franja: no hace falta temporizador.
+            KillTimer(hwnd, 1);
+            SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                rc.left,
+                rc.top,
+                rc.right - rc.left,
+                rc.bottom - rc.top,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
+            );
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+        } else {
+            quitar_appbar(hwnd);
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & !(WS_EX_NOACTIVATE as isize);
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
+            let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            let ancho = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(640);
+            let alto = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(480);
+            SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                x,
+                y,
+                ancho,
+                alto,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
+            );
+            ShowWindow(hwnd, SW_SHOW);
+            SetTimer(hwnd, 1, 50, None);
+            SetForegroundWindow(hwnd);
+            UpdateWindow(hwnd);
         }
     }
 
@@ -254,9 +417,17 @@ mod win {
                 0
             }
             WM_ERASEBKGND => 1,
-            WM_TIMER => {
-                FASE.fetch_add(1, Ordering::Relaxed);
+            WM_APLICAR => {
+                configurar_layout(hwnd);
                 InvalidateRect(hwnd, std::ptr::null(), 0);
+                0
+            }
+            WM_TIMER => {
+                // La franja publicitaria es estática: sin repintados periódicos.
+                if MODO.load(Ordering::SeqCst) == 1 {
+                    FASE.fetch_add(1, Ordering::Relaxed);
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
                 0
             }
             WM_CLOSE => {
@@ -265,6 +436,7 @@ mod win {
             }
             WM_DESTROY => {
                 KillTimer(hwnd, 1);
+                quitar_appbar(hwnd);
                 PostQuitMessage(0);
                 0
             }
@@ -369,6 +541,10 @@ mod win {
 
     fn pintar(hdc: HDC, w: i32, h: i32) {
         unsafe {
+            if MODO.load(Ordering::SeqCst) == 2 {
+                pintar_publicidad(hdc, w, h);
+                return;
+            }
             // Doble búfer para que la animación no parpadee.
             let mem = CreateCompatibleDC(hdc);
             let bmp = CreateCompatibleBitmap(hdc, w, h);
@@ -608,6 +784,251 @@ mod win {
             DeleteDC(mem);
         }
     }
+
+    /// Franja publicitaria lateral que se muestra durante la sesión activa.
+    /// Estática (sin temporizador ni animación), GDI puro, ~1 repintado al abrir.
+    fn pintar_publicidad(hdc: HDC, w: i32, h: i32) {
+        unsafe {
+            let mem = CreateCompatibleDC(hdc);
+            let bmp = CreateCompatibleBitmap(hdc, w, h);
+            let prev = SelectObject(mem, bmp as _);
+            let dc = mem;
+
+            let rc_todo = RECT { left: 0, top: 0, right: w, bottom: h };
+            let fondo = Pincel::nuevo(color(BG));
+            FillRect(dc, &rc_todo, fondo.0);
+
+            let k = (w as f32 / 112.0).clamp(0.82, 1.35);
+            let i = |v: f32| -> i32 { (v * k).round() as i32 };
+            let cx = w / 2;
+
+            // Borde izquierdo y acento superior de marca.
+            let borde = Pincel::nuevo(color(BORDE));
+            FillRect(dc, &RECT { left: 0, top: 0, right: i(2.0).max(1), bottom: h }, borde.0);
+            let acento = Pincel::nuevo(color(NARANJA));
+            FillRect(dc, &RECT { left: 0, top: 0, right: w, bottom: i(3.0).max(2) }, acento.0);
+            let acento_azul = Pincel::nuevo(color(AZUL));
+            FillRect(dc, &RECT { left: 0, top: i(3.0).max(2), right: w, bottom: i(5.0).max(3) }, acento_azul.0);
+
+            let top = ((h - i(250.0)) / 2).max(i(26.0));
+
+            // Logo: esfera blanca con bandas naranja y azul.
+            let ly = top + i(16.0);
+            let r = i(14.0).max(8);
+            let old_pen = SelectObject(dc, GetStockObject(NULL_PEN as i32) as _);
+            let esfera = Pincel::nuevo(color(BLANCO));
+            let b0 = SelectObject(dc, esfera.0 as _);
+            Ellipse(dc, cx - r, ly - r, cx + r, ly + r);
+            SelectObject(dc, b0);
+            let hrgn = CreateEllipticRgn(cx - r, ly - r, cx + r, ly + r);
+            SelectClipRgn(dc, hrgn);
+            let band_n = Pincel::nuevo(color(NARANJA));
+            FillRect(
+                dc,
+                &RECT {
+                    left: cx - r,
+                    top: ly - (r * 60) / 100,
+                    right: cx + r,
+                    bottom: ly - (r * 22) / 100,
+                },
+                band_n.0,
+            );
+            let band_a = Pincel::nuevo(color(AZUL));
+            FillRect(
+                dc,
+                &RECT {
+                    left: cx - r,
+                    top: ly + (r * 14) / 100,
+                    right: cx + r,
+                    bottom: ly + (r * 52) / 100,
+                },
+                band_a.0,
+            );
+            SelectClipRgn(dc, std::ptr::null_mut());
+            DeleteObject(hrgn as _);
+            let aro = Lapiz(CreatePen(PS_SOLID, i(1.3).max(1), color(AZUL)));
+            let p_prev = SelectObject(dc, aro.0 as _);
+            let old_br = SelectObject(dc, GetStockObject(NULL_BRUSH as i32) as _);
+            Ellipse(dc, cx - r, ly - r, cx + r, ly + r);
+            SelectObject(dc, old_br);
+            SelectObject(dc, p_prev);
+            SelectObject(dc, old_pen);
+
+            // Etiqueta.
+            let f_eti = fuente(i(8.8).max(8), 700);
+            let r_eti = RECT {
+                left: i(6.0),
+                top: top + i(38.0),
+                right: w - i(6.0),
+                bottom: top + i(52.0),
+            };
+            texto(
+                dc,
+                super::PROMO_ETIQUETA,
+                &f_eti,
+                color(NARANJA),
+                r_eti,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+
+            // --- Iconos: panque apilado + taza de café (formas simples) ---
+            let pen_null = SelectObject(dc, GetStockObject(NULL_PEN as i32) as _);
+            let py = top + i(72.0);
+            let px = cx - i(19.0);
+            let pw = i(42.0);
+            let ph = i(10.0);
+            let plato = Pincel::nuevo(color(BORDE));
+            let bp = SelectObject(dc, plato.0 as _);
+            Ellipse(dc, px - pw / 2 - i(4.0), py + i(20.0), px + pw / 2 + i(4.0), py + i(28.0));
+            SelectObject(dc, bp);
+            for n in 0..3 {
+                let col = match n {
+                    0 => mezcla(NARANJA, BLANCO, 0.22),
+                    1 => color(NARANJA),
+                    _ => mezcla(NARANJA, (110, 55, 15), 0.25),
+                };
+                let panc = Pincel::nuevo(col);
+                let b = SelectObject(dc, panc.0 as _);
+                let y = py + i(3.0) + i(6.0 * n as f32);
+                Ellipse(dc, px - pw / 2, y, px + pw / 2, y + ph);
+                SelectObject(dc, b);
+            }
+            // Mantequilla.
+            let mantequilla = Pincel::nuevo(color((255, 220, 130)));
+            let bm = SelectObject(dc, mantequilla.0 as _);
+            let mw = i(10.0);
+            let mh = i(5.0);
+            let my = py + i(1.0);
+            RoundRect(dc, px - mw / 2, my, px + mw / 2, my + mh, i(2.0), i(2.0));
+            SelectObject(dc, bm);
+
+            // Taza de café con vapor y asa.
+            let tx = cx + i(15.0);
+            let ty = py + i(2.0);
+            let tw = i(26.0);
+            let th = i(24.0);
+            let vapor = Lapiz(CreatePen(PS_SOLID, i(1.5).max(1), color(SECUNDARIO)));
+            let pv = SelectObject(dc, vapor.0 as _);
+            MoveToEx(dc, tx + i(7.0), ty - i(9.0), std::ptr::null_mut());
+            LineTo(dc, tx + i(9.0), ty - i(4.0));
+            MoveToEx(dc, tx + i(15.0), ty - i(11.0), std::ptr::null_mut());
+            LineTo(dc, tx + i(17.0), ty - i(5.0));
+            SelectObject(dc, pv);
+            let asa = Lapiz(CreatePen(PS_SOLID, i(2.2).max(1), color(BLANCO)));
+            let pa = SelectObject(dc, asa.0 as _);
+            let ba = SelectObject(dc, GetStockObject(NULL_BRUSH as i32) as _);
+            Ellipse(dc, tx + tw - i(3.0), ty + i(6.0), tx + tw + i(9.0), ty + i(18.0));
+            SelectObject(dc, ba);
+            SelectObject(dc, pa);
+            let taza = Pincel::nuevo(color(BLANCO));
+            let bt = SelectObject(dc, taza.0 as _);
+            RoundRect(dc, tx, ty, tx + tw, ty + th, i(5.0), i(5.0));
+            let franja = Pincel::nuevo(color(NARANJA));
+            FillRect(
+                dc,
+                &RECT {
+                    left: tx + i(2.0),
+                    top: ty + th - i(6.0),
+                    right: tx + tw - i(2.0),
+                    bottom: ty + th - i(3.0),
+                },
+                franja.0,
+            );
+            let cafe = Pincel::nuevo(color((92, 54, 28)));
+            let bc = SelectObject(dc, cafe.0 as _);
+            Ellipse(dc, tx + i(2.0), ty + i(1.0), tx + tw - i(2.0), ty + i(6.0));
+            SelectObject(dc, bc);
+            SelectObject(dc, bt);
+            SelectObject(dc, pen_null);
+
+            // --- Textos de la promoción ---------------------------------
+            let f_t1 = fuente(i(14.5).max(11), 700);
+            let r_t1 = RECT {
+                left: i(4.0),
+                top: top + i(126.0),
+                right: w - i(4.0),
+                bottom: top + i(146.0),
+            };
+            texto(
+                dc,
+                super::PROMO_TITULO_A,
+                &f_t1,
+                color(BLANCO),
+                r_t1,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+            let f_t2 = fuente(i(11.0).max(9), 700);
+            let r_t2 = RECT {
+                left: i(4.0),
+                top: top + i(146.0),
+                right: w - i(4.0),
+                bottom: top + i(162.0),
+            };
+            texto(
+                dc,
+                super::PROMO_TITULO_B,
+                &f_t2,
+                color(NARANJA),
+                r_t2,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+
+            let sep = Pincel::nuevo(color(NARANJA));
+            FillRect(
+                dc,
+                &RECT {
+                    left: cx - i(16.0),
+                    top: top + i(172.0),
+                    right: cx + i(16.0),
+                    bottom: top + i(174.5),
+                },
+                sep.0,
+            );
+
+            // Precio autoajustado al ancho de la franja.
+            let maxw = w - i(12.0);
+            let mut ppx = i(15.0).max(11);
+            while ppx > 9 && medir(ppx, 700, super::PROMO_PRECIO) > maxw {
+                ppx -= 1;
+            }
+            let f_pre = fuente(ppx, 700);
+            let r_pre = RECT {
+                left: i(2.0),
+                top: top + i(180.0),
+                right: w - i(2.0),
+                bottom: top + i(206.0),
+            };
+            texto(
+                dc,
+                super::PROMO_PRECIO,
+                &f_pre,
+                color(BLANCO),
+                r_pre,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+
+            let f_pie = fuente(i(8.5).max(8), 500);
+            let r_pie = RECT {
+                left: i(3.0),
+                top: h - i(30.0),
+                right: w - i(3.0),
+                bottom: h - i(16.0),
+            };
+            texto(
+                dc,
+                super::PROMO_PIE,
+                &f_pie,
+                color(APAGADO),
+                r_pie,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+
+            BitBlt(hdc, 0, 0, w, h, dc, 0, 0, SRCCOPY);
+            SelectObject(dc, prev);
+            DeleteObject(bmp as _);
+            DeleteDC(mem);
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -625,6 +1046,7 @@ impl Bloqueo {
     }
     pub fn mostrar(self: &std::sync::Arc<Self>, _mensaje: &'static str) {}
     pub fn mostrar_estado(self: &std::sync::Arc<Self>, _vista: VistaPuesto) {}
+    pub fn mostrar_publicidad(self: &std::sync::Arc<Self>, _vista: VistaPuesto) {}
     pub fn ocultar(&self) {}
     pub fn esta_visible(&self) -> bool {
         false
