@@ -260,7 +260,8 @@ async fn bucle_heartbeat(
         .await
         {
             Ok(resp) => {
-                let sesion = resp.sesion_activa.map(|s| s.id);
+                let sesion = resp.sesion_activa.as_ref().map(|s| s.id.clone());
+                let inicio = resp.sesion_activa.as_ref().map(|s| s.inicio.timestamp());
                 let instr = a_instruccion(&resp.instruccion);
                 nucleo.exito(sesion, instr);
                 // Publicar el estado deseado en el pipe: solo `Bloquear`
@@ -292,6 +293,7 @@ async fn bucle_heartbeat(
                     g.deseado = Some(deseado);
                     g.motivo = motivo;
                     g.conectado = Some(true);
+                    g.sesion_inicio = inicio;
                 }
                 backoff = intervalo;
                 log_svc(
@@ -604,6 +606,7 @@ fn hilo_pipe(ui: Arc<Mutex<UiEstado>>, stop: Arc<AtomicBool>, sid_ui: String, lo
                     motivo: if d == EstadoPuesto::Bloqueado { g.motivo } else { None },
                     conectado: g.conectado,
                     estacion: g.estacion.clone(),
+                    sesion_inicio: g.sesion_inicio,
                 }),
                 Err(_) => None,
             };

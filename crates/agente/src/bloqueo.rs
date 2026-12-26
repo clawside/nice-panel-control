@@ -67,6 +67,16 @@ pub fn ancho_publicidad(ancho_pantalla: i32) -> i32 {
     (((ancho_pantalla.max(640) as f32) * 0.085).round() as i32).clamp(104, 150)
 }
 
+/// Formato compacto del contador de sesión: `MM:SS` o `HH:MM:SS` si pasa de 1 h.
+pub fn formatear_tiempo(seg: u64) -> String {
+    let (h, m, s) = (seg / 3600, (seg % 3600) / 60, seg % 60);
+    if h > 0 {
+        format!("{h:02}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
+}
+
 #[cfg(test)]
 mod pruebas_publicidad {
     use super::*;
@@ -78,13 +88,18 @@ mod pruebas_publicidad {
         assert_eq!(ancho_publicidad(1920), 150);
         assert_eq!(ancho_publicidad(3840), 150);
         assert!(ancho_publicidad(1366) * 100 / 1366 <= 9);
+        assert_eq!(formatear_tiempo(0), "00:00");
+        assert_eq!(formatear_tiempo(65), "01:05");
+        assert_eq!(formatear_tiempo(59 * 60 + 59), "59:59");
+        assert_eq!(formatear_tiempo(3600), "01:00:00");
+        assert_eq!(formatear_tiempo(3661), "01:01:01");
     }
 }
 
 #[cfg(windows)]
 mod win {
     use super::{MotivoPantalla, VistaPuesto};
-    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU8, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, AtomicU32, AtomicU8, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread;
 
@@ -155,6 +170,8 @@ mod win {
     static MODO: AtomicU8 = AtomicU8::new(0);
     /// Registro activo de la ventana como AppBar (reserva el borde derecho).
     static APPBAR: AtomicBool = AtomicBool::new(false);
+    /// Inicio UTC (segundos UNIX) de la sesión activa; 0 = sin dato.
+    static INICIO_SESION: AtomicI64 = AtomicI64::new(0);
     /// Mensaje privado: aplicar el modo/geometría actual a la ventana viva.
     const WM_APLICAR: u32 = 0x8000 + 1;
     /// Mensaje privado de notificación AppBar (ABN_POSCHANGED = 1).
@@ -197,10 +214,11 @@ mod win {
         }
 
         /// Sesión activa: muestra la franja publicitaria del borde derecho.
-        pub fn mostrar_publicidad(self: &Arc<Self>, vista: VistaPuesto) {
+        pub fn mostrar_publicidad(self: &Arc<Self>, vista: VistaPuesto, inicio_unix: Option<i64>) {
             if let Ok(mut v) = VISTA.lock() {
                 *v = vista;
             }
+            INICIO_SESION.store(inicio_unix.unwrap_or(0), Ordering::SeqCst);
             MODO.store(2, Ordering::SeqCst);
             self.aplicar();
         }
@@ -363,13 +381,20 @@ mod win {
                     bottom: sh,
                 };
             }
-            // Oculta primero para soltar el foco si venía de pantalla completa.
-            ShowWindow(hwnd, SW_HIDE);
+            // Si venía de pantalla completa, ocultar una vez para soltar el
+            // foco; en cambios de resolución con la franja ya visible NO se
+            // oculta, para que Explorer reacomode las ventanas maximizadas.
+            let ex_antes = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let ya_promo = (ex_antes & (WS_EX_NOACTIVATE as isize)) != 0;
+            if !ya_promo {
+                ShowWindow(hwnd, SW_HIDE);
+            }
             // No robar foco ni activarse al aparecer.
-            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) | (WS_EX_NOACTIVATE as isize);
+            let ex = ex_antes | (WS_EX_NOACTIVATE as isize);
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
-            // Sin animación en la franja: no hace falta temporizador.
+            // En la franja el temporizador solo refresca el contador (1 s).
             KillTimer(hwnd, 1);
+            SetTimer(hwnd, 1, 1000, None);
             SetWindowPos(
                 hwnd,
                 HWND_TOPMOST,
@@ -445,10 +470,17 @@ mod win {
                 0
             }
             WM_TIMER => {
-                // La franja publicitaria es estática: sin repintados periódicos.
-                if MODO.load(Ordering::SeqCst) == 1 {
-                    FASE.fetch_add(1, Ordering::Relaxed);
-                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                match MODO.load(Ordering::SeqCst) {
+                    // Pantalla de bloqueo: animación a 20 fps.
+                    1 => {
+                        FASE.fetch_add(1, Ordering::Relaxed);
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                    }
+                    // Franja publicitaria: solo cambia el reloj de sesión (1 s).
+                    2 => {
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                    }
+                    _ => {}
                 }
                 0
             }
@@ -832,7 +864,7 @@ mod win {
             let acento_azul = Pincel::nuevo(color(AZUL));
             FillRect(dc, &RECT { left: 0, top: i(3.0).max(2), right: w, bottom: i(5.0).max(3) }, acento_azul.0);
 
-            let top = ((h - i(250.0)) / 2).max(i(26.0));
+            let top = ((h - i(262.0)) / 2).max(i(20.0));
 
             // Logo: esfera blanca con bandas naranja y azul.
             let ly = top + i(16.0);
@@ -1029,6 +1061,54 @@ mod win {
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE,
             );
 
+            // Contador de tiempo de la sesión activa (caja redondeada).
+            let inicio = INICIO_SESION.load(Ordering::SeqCst);
+            let ahora = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let seg = if inicio > 0 { (ahora - inicio).max(0) as u64 } else { 0 };
+            let reloj = super::formatear_tiempo(seg);
+            let t_top = top + i(214.0);
+            let t_bot = top + i(262.0);
+            let pen_t = Lapiz(CreatePen(PS_SOLID, i(1.2).max(1), color(BORDE)));
+            let p_t = SelectObject(dc, pen_t.0 as _);
+            let br_t = Pincel::nuevo(color(SURFACE));
+            let b_t = SelectObject(dc, br_t.0 as _);
+            RoundRect(dc, i(9.0), t_top, w - i(9.0), t_bot, i(8.0), i(8.0));
+            SelectObject(dc, b_t);
+            SelectObject(dc, p_t);
+            let f_tl = fuente(i(6.8).max(7), 700);
+            let r_tl = RECT {
+                left: i(10.0),
+                top: t_top + i(5.0),
+                right: w - i(10.0),
+                bottom: t_top + i(15.0),
+            };
+            texto(
+                dc,
+                "TIEMPO DE SESIÓN",
+                &f_tl,
+                color(NARANJA),
+                r_tl,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+            let f_tv = fuente(i(17.0).max(12), 700);
+            let r_tv = RECT {
+                left: i(8.0),
+                top: t_top + i(15.0),
+                right: w - i(8.0),
+                bottom: t_bot - i(4.0),
+            };
+            texto(
+                dc,
+                &reloj,
+                &f_tv,
+                color(BLANCO),
+                r_tv,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+
             let f_pie = fuente(i(8.5).max(8), 500);
             let r_pie = RECT {
                 left: i(3.0),
@@ -1068,7 +1148,7 @@ impl Bloqueo {
     }
     pub fn mostrar(self: &std::sync::Arc<Self>, _mensaje: &'static str) {}
     pub fn mostrar_estado(self: &std::sync::Arc<Self>, _vista: VistaPuesto) {}
-    pub fn mostrar_publicidad(self: &std::sync::Arc<Self>, _vista: VistaPuesto) {}
+    pub fn mostrar_publicidad(self: &std::sync::Arc<Self>, _vista: VistaPuesto, _inicio_unix: Option<i64>) {}
     pub fn ocultar(&self) {}
     pub fn esta_visible(&self) -> bool {
         false

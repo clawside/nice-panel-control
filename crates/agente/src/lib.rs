@@ -169,6 +169,10 @@ pub struct MensajeEstado {
     /// Nombre público de la estación (p. ej. PC-01).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estacion: Option<String>,
+    /// Fase 12: inicio de la sesión activa (segundos UNIX UTC) para el reloj
+    /// del puesto; `None` si no hay sesión.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sesion_inicio: Option<i64>,
 }
 
 /// Línea interfaz de puesto → servicio: `{"ack":"bloqueado"}`.
@@ -188,6 +192,8 @@ pub struct UiEstado {
     pub confirmado: Option<EstadoPuesto>,
     /// Motivo a mostrar cuando `deseado == Bloqueado`.
     pub motivo: Option<MotivoPuesto>,
+    /// Inicio UTC (segundos UNIX) de la sesión activa según el servidor.
+    pub sesion_inicio: Option<i64>,
     /// Conexión real con el servidor (según el último heartbeat).
     pub conectado: Option<bool>,
     /// Nombre de la estación para la pantalla.
@@ -425,6 +431,7 @@ mod tests {
             motivo: Some(MotivoPuesto::SinSesion),
             conectado: Some(true),
             estacion: Some("PC-01".into()),
+            sesion_inicio: None,
         };
         assert_eq!(
             serde_json::to_string(&e).unwrap(),

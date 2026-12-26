@@ -220,7 +220,7 @@ mod win {
                             motivo: MotivoPantalla::SinSesion,
                             estacion: msg.estacion.clone().unwrap_or_default(),
                         };
-                        bloqueo.mostrar_publicidad(vista);
+                        bloqueo.mostrar_publicidad(vista, msg.sesion_inicio);
                         log(&format!(
                             "estado recibido: desbloqueado -> franja publicitaria (conectado={:?} estacion={:?})",
                             msg.conectado, msg.estacion
