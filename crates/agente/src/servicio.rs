@@ -172,8 +172,8 @@ fn correr(cfg_path: &str, log: &Path) -> Result<(), String> {
     log_svc(
         log,
         &format!(
-            "servicio iniciando: pc_id={} servidor={} ui_sid={}",
-            cfg.pc_id, cfg.servidor, sid_ui
+            "servicio iniciando: pc_id={} servidor={} ui_sid={} ui_usuario={:?}",
+            cfg.pc_id, cfg.servidor, sid_ui, cfg.ui_usuario
         ),
     );
 
@@ -244,7 +244,7 @@ async fn bucle_heartbeat(
         // Fase 11: «interfaz lista» = conectada Y con ACK confirmado del
         // estado deseado. Ella es la que habilita la PC en el servidor.
         let interfaz_lista = conectada && deseado_ui.is_some() && confirmado == deseado_ui;
-        let usuario_int = usuario_interactivo(&cfg);
+        let usuario_int = usuario_interactivo(&cfg, conectada);
         let sesion_local = Some(format!(
             "ui={}",
             confirmado.map(|e| e.as_str()).unwrap_or("none")
@@ -297,14 +297,15 @@ async fn bucle_heartbeat(
                 log_svc(
                     log,
                     &format!(
-                        "heartbeat {}: {:?} instruccion={:?} sesion={:?} ui_activa={} deseado={} confirmado={:?}",
+                        "heartbeat {}: {:?} instruccion={:?} sesion={:?} ui_activa={} deseado={} confirmado={:?} usuario_int={}",
                         cfg.pc_id,
                         nucleo.estado,
                         nucleo.ultima_instruccion,
                         nucleo.sesion_confirmada,
                         conectada,
                         deseado.as_str(),
-                        confirmado
+                        confirmado,
+                        usuario_int
                     ),
                 );
             }
@@ -352,7 +353,7 @@ async fn bucle_heartbeat(
 
 /// Fase 11: ¿hay una sesión interactiva (activa o desconectada) del usuario
 /// estándar del puesto? Se consulta la API WTS de Windows.
-fn usuario_interactivo(cfg: &ConfigAgente) -> bool {
+fn usuario_interactivo(cfg: &ConfigAgente, ui_conectada: bool) -> bool {
     #[cfg(windows)]
     {
         let Some(nombre) = cfg.ui_usuario.as_deref() else {
@@ -371,12 +372,25 @@ fn usuario_interactivo(cfg: &ConfigAgente) -> bool {
             let mut info: *mut WTS_SESSION_INFOW = std::ptr::null_mut();
             let mut count: u32 = 0;
             if WTSEnumerateSessionsW(WTS_CURRENT_SERVER_HANDLE, 0, 1, &mut info, &mut count) == 0 {
-                return false;
+                // Cuenta de servicio con privilegios mínimos: WTS puede no
+                // enumerar sesiones. Cae al estado del pipe (cliente del SID
+                // autorizado) para no marcar inactivo un puesto con interfaz.
+                return ui_conectada;
             }
             let mut encontrado = false;
+            // Si el servicio (cuenta virtual) no tiene permiso para leer el
+            // nombre de la sesión (WTSQuerySessionInformationW falla), basta
+            // con que exista una sesión interactiva activa/desconectada: el
+            // named pipe ya está restringido al SID del usuario estándar y
+            // sin interfaz conectada el servidor no habilita la PC.
+            let mut consulta_fallo = false;
+            let mut algun_nombre_leido = false;
             for i in 0..count as usize {
                 let ses = &*info.add(i);
                 if ses.State != WTSActive && ses.State != WTSDisconnected {
+                    continue;
+                }
+                if ses.SessionId == 0 {
                     continue;
                 }
                 let mut buf: *mut u16 = std::ptr::null_mut();
@@ -394,20 +408,25 @@ fn usuario_interactivo(cfg: &ConfigAgente) -> bool {
                     let slice = std::slice::from_raw_parts(buf, n);
                     let user = String::from_utf16_lossy(slice);
                     WTSFreeMemory(buf as *mut core::ffi::c_void);
+                    if !user.trim().is_empty() {
+                        algun_nombre_leido = true;
+                    }
                     if user.eq_ignore_ascii_case(nombre) {
                         encontrado = true;
                         break;
                     }
+                } else {
+                    consulta_fallo = true;
                 }
             }
             WTSFreeMemory(info as *mut core::ffi::c_void);
             let _ = WTSSessionInfoEx;
-            encontrado
+            encontrado || (consulta_fallo && !algun_nombre_leido) || ui_conectada
         }
     }
     #[cfg(not(windows))]
     {
-        let _ = cfg;
+        let _ = (cfg, ui_conectada);
         false
     }
 }
