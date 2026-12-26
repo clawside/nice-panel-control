@@ -3,5 +3,5 @@
   "identifier": "default",
   "description": "Permisos mínimos del panel Nice Panel Control",
   "windows": ["main"],
-  "permissions": ["core:default"]
+  "permissions": ["core:default", "core:webview:allow-set-webview-zoom"]
 }

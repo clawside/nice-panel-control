@@ -102,6 +102,127 @@ btnBarra.addEventListener("click", () => {
   aplicarBarra(barraPlegada);
 });
 
+// ---------------------------------------------------------------------------
+// Zoom de interfaz: Ctrl + rueda del ratón, Ctrl + "+" / "-", Ctrl + 0 = 100 %.
+// Preferencia local del equipo (no se sincroniza con el servidor).
+// ---------------------------------------------------------------------------
+const CLAVE_ZOOM = "nice-panel-zoom";
+const ZOOM_MIN = 0.75;
+const ZOOM_MAX = 1.5;
+const ZOOM_PASO = 0.1;
+
+function limitarZoom(n: number): number {
+  return Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, Math.round(n * 100) / 100));
+}
+function leerZoom(): number {
+  try {
+    const v = parseFloat(localStorage.getItem(CLAVE_ZOOM) ?? "1");
+    return Number.isFinite(v) ? limitarZoom(v) : 1;
+  } catch {
+    return 1;
+  }
+}
+let zoomActual = leerZoom();
+let zoomNativo: boolean | null = null;
+let zoomNativoSet: ((escala: number) => Promise<void>) | null = null;
+let zoomAvisoTimer: number | null = null;
+let ruedaZoomBloqueada = false;
+
+function pintarZoomCSS() {
+  const raiz = document.documentElement;
+  if (zoomActual === 1) raiz.style.removeProperty("zoom");
+  else raiz.style.zoom = String(zoomActual);
+  raiz.dataset.zoom = String(Math.round(zoomActual * 100));
+}
+function guardarZoom() {
+  try {
+    localStorage.setItem(CLAVE_ZOOM, String(zoomActual));
+  } catch {
+    /* preferencia solo de esta sesión */
+  }
+}
+function avisarZoom() {
+  if (zoomAvisoTimer != null) window.clearTimeout(zoomAvisoTimer);
+  zoomAvisoTimer = window.setTimeout(() => {
+    toast(`Zoom ${Math.round(zoomActual * 100)} %`, "info");
+  }, 140);
+}
+function aplicarZoom(avisar = true) {
+  guardarZoom();
+  if (zoomNativo === true && zoomNativoSet) {
+    document.documentElement.style.removeProperty("zoom");
+    void zoomNativoSet(zoomActual).catch(() => {
+      zoomNativo = false;
+      pintarZoomCSS();
+    });
+  } else if (zoomNativo === false) {
+    pintarZoomCSS();
+  } else {
+    pintarZoomCSS();
+    if (!zoomNativoSet) {
+      void import("@tauri-apps/api/webview")
+        .then(async ({ getCurrentWebview }) => {
+          const setter = (escala: number) => getCurrentWebview().setZoom(escala);
+          zoomNativoSet = setter;
+          await setter(zoomActual);
+          zoomNativo = true;
+          document.documentElement.style.removeProperty("zoom");
+        })
+        .catch(() => {
+          zoomNativo = false;
+          pintarZoomCSS();
+        });
+    }
+  }
+  document.documentElement.dataset.zoom = String(Math.round(zoomActual * 100));
+  if (avisar) avisarZoom();
+}
+function cambiarZoom(delta: number) {
+  const nuevo = limitarZoom(zoomActual + delta);
+  if (nuevo === zoomActual) return;
+  zoomActual = nuevo;
+  aplicarZoom(true);
+}
+function fijarZoom(nuevo: number) {
+  const n = limitarZoom(nuevo);
+  if (n === zoomActual) return;
+  zoomActual = n;
+  aplicarZoom(true);
+}
+if (zoomActual !== 1) pintarZoomCSS();
+void import("@tauri-apps/api/webview")
+  .then(async ({ getCurrentWebview }) => {
+    const setter = (escala: number) => getCurrentWebview().setZoom(escala);
+    zoomNativoSet = setter;
+    await setter(zoomActual);
+    zoomNativo = true;
+    document.documentElement.style.removeProperty("zoom");
+    document.documentElement.dataset.zoom = String(Math.round(zoomActual * 100));
+  })
+  .catch(() => {
+    zoomNativo = false;
+    pintarZoomCSS();
+  });
+
+window.addEventListener(
+  "wheel",
+  (ev) => {
+    if (!(ev.ctrlKey || ev.metaKey)) return;
+    ev.preventDefault();
+    if (ev.deltaY === 0 || ruedaZoomBloqueada) return;
+    ruedaZoomBloqueada = true;
+    window.setTimeout(() => {
+      ruedaZoomBloqueada = false;
+    }, 45);
+    cambiarZoom(ev.deltaY < 0 ? ZOOM_PASO : -ZOOM_PASO);
+  },
+  { passive: false },
+);
+(window as unknown as Record<string, unknown>).__niceZoom = {
+  get: () => zoomActual,
+  set: (n: number) => fijarZoom(n),
+};
+
 type VistaActiva = VistaPanel | VistaReal;
 
 let vistaMontada: VistaActiva | null = null;
@@ -381,12 +502,29 @@ function botonPcDe(accion: string, pc: string): HTMLButtonElement | null {
  * panel lateral abierto (salvo Esc). Nunca se disparan con Ctrl/Alt/Meta.
  */
 document.addEventListener("keydown", (ev) => {
-  if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && (ev.key === "b" || ev.key === "B")) {
-    ev.preventDefault();
-    barraPlegada = !barraPlegada;
-    guardarBarraPlegada(barraPlegada);
-    aplicarBarra(barraPlegada);
-    return;
+  if ((ev.ctrlKey || ev.metaKey) && !ev.altKey) {
+    if (ev.key === "=" || ev.key === "+") {
+      ev.preventDefault();
+      cambiarZoom(ZOOM_PASO);
+      return;
+    }
+    if (ev.key === "-" || ev.key === "_") {
+      ev.preventDefault();
+      cambiarZoom(-ZOOM_PASO);
+      return;
+    }
+    if (ev.key === "0") {
+      ev.preventDefault();
+      fijarZoom(1);
+      return;
+    }
+    if (ev.key === "b" || ev.key === "B") {
+      ev.preventDefault();
+      barraPlegada = !barraPlegada;
+      guardarBarraPlegada(barraPlegada);
+      aplicarBarra(barraPlegada);
+      return;
+    }
   }
   if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
 

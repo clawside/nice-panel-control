@@ -1942,3 +1942,43 @@ body { font-size: 13.5px; }
   .reloj-cifra { font-size: 52px; }
   .monto { font-size: 30px; }
 }
+
+/* --- Textos largos: sin elipsis ni recortes; saltos limpios --------------- */
+html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
+.cabecera { flex-wrap: wrap; }
+.cabecera-titulo { min-width: 0; flex: 1 1 300px; }
+.cabecera-titulo h1, .cabecera-titulo p { overflow-wrap: anywhere; }
+.marca-texto strong, .marca-texto span { white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere; word-break: break-word; }
+.nav-item .nav-texto { white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere; }
+.pie-barra .pie-texto { white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere; line-height: 1.35; }
+.tarjeta-resumen { overflow: visible; }
+.tarjeta-resumen .rotulo,
+.tarjeta-resumen .valor,
+.tarjeta-resumen .detalle { white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere; word-break: break-word; }
+.pill { white-space: normal; overflow-wrap: anywhere; max-width: 100%; }
+.estado { white-space: normal; flex: 0 1 auto; max-width: 100%; overflow-wrap: anywhere; }
+.pc-demo { overflow: visible; }
+.pc-nombre { white-space: normal; overflow-wrap: anywhere; flex-wrap: wrap; align-items: baseline; }
+.pc-extra { white-space: normal; overflow-wrap: anywhere; }
+.chip { white-space: normal; overflow-wrap: anywhere; max-width: 100%; }
+.pc-meta { min-width: 0; }
+.btn { white-space: normal; overflow-wrap: anywhere; text-align: center; line-height: 1.25; }
+.pc-acciones .btn-secundario { white-space: normal; }
+.modal-cab, .modal-cab > div { min-width: 0; }
+.modal h3, .modal .modal-desc, .modal-resumen span { overflow-wrap: anywhere; }
+.modal-resumen { grid-template-columns: minmax(0, 1fr) auto; }
+.tabla th, .tabla-mini th { white-space: normal; overflow-wrap: anywhere; }
+.tabla td, .tabla-mini td { overflow-wrap: anywhere; word-break: break-word; }
+.consumo-info { min-width: 0; }
+.consumo-nombre, .consumo-meta { overflow-wrap: anywhere; word-break: break-word; }
+.consumo-nombre { flex-wrap: wrap; }
+.consumo-importe { white-space: nowrap; }
+.tema-texto b, .tema-texto span { overflow-wrap: anywhere; }
+.login-claim h2, .login-claim p, .login-marca-texto strong, .login-puntos li { overflow-wrap: anywhere; }
+.login-panel h2, .panel h2, .campo label, .campo .ayuda, .campo input, .campo select { overflow-wrap: anywhere; }
+.hist-conteo { white-space: normal; }
+.cambio-ts { white-space: normal; }
+.cambio-fila { overflow-wrap: anywhere; }
+.banner-demo, .banner-error, .banner-ok { overflow-wrap: anywhere; }
+.toast { overflow-wrap: anywhere; }
+.ayuda-tema, .etiqueta-modulo, .hist-conteo, .cuenta-vacio, .cuenta-vacio-li { overflow-wrap: anywhere; }
