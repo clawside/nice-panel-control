@@ -157,6 +157,10 @@ mod win {
     static APPBAR: AtomicBool = AtomicBool::new(false);
     /// Mensaje privado: aplicar el modo/geometría actual a la ventana viva.
     const WM_APLICAR: u32 = 0x8000 + 1;
+    /// Mensaje privado de notificación AppBar (ABN_POSCHANGED = 1).
+    const WM_APPBAR_NOTIFY: u32 = 0x8000 + 2;
+    /// Cambio de resolución/área de escritorio (p. ej. al redimensionar la VM).
+    const WM_DISPLAYCHANGE: u32 = 0x007E;
 
     /// Estado del bloqueo compartido entre el hilo del heartbeat y la ventana.
     #[derive(Default)]
@@ -336,6 +340,7 @@ mod win {
                 let mut nuevo: APPBARDATA = std::mem::zeroed();
                 nuevo.cbSize = abd.cbSize;
                 nuevo.hWnd = hwnd as _;
+                nuevo.uCallbackMessage = WM_APPBAR_NOTIFY;
                 if SHAppBarMessage(ABM_NEW, &mut nuevo) != 0 {
                     APPBAR.store(true, Ordering::SeqCst);
                 }
@@ -420,6 +425,23 @@ mod win {
             WM_APLICAR => {
                 configurar_layout(hwnd);
                 InvalidateRect(hwnd, std::ptr::null(), 0);
+                0
+            }
+            WM_DISPLAYCHANGE => {
+                // La VM cambió de resolución (redimensión de vmconnect/RDP):
+                // recalcular ancho, AppBar y posición sin esperar otro evento.
+                if MODO.load(Ordering::SeqCst) != 0 {
+                    configurar_layout(hwnd);
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+                0
+            }
+            WM_APPBAR_NOTIFY => {
+                // ABN_POSCHANGED (1): cambió el área de trabajo/barra de tareas.
+                if wparam == 1 && MODO.load(Ordering::SeqCst) == 2 {
+                    configurar_layout(hwnd);
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
                 0
             }
             WM_TIMER => {
